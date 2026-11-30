@@ -8,6 +8,7 @@ settings, upload, deletion, or vendor requests are changed here.
 import time
 
 from httpx import TransportError
+from object_storage import bucket as file_bucket
 
 
 _RETRY_DELAYS = (0.2, 0.4)
@@ -17,7 +18,7 @@ _RETRY_BUDGET = 60.0
 
 def download_artwork(app, path):
     deadline = time.monotonic() + _RETRY_BUDGET
-    bucket = app.SUPABASE.storage.from_(app.SUPABASE_PRIVATE_BUCKET)
+    bucket = file_bucket(app, private=True)
     for attempt in range(len(_RETRY_DELAYS) + 1):
         try:
             return bucket.download(path)

@@ -19,6 +19,7 @@ from bisect import bisect_left
 from urllib.parse import urlsplit
 
 from PIL import Image
+from object_storage import ASSET_ROUTE, bucket as file_bucket, public_asset_key, uses_r2
 
 VERSION = 'editable-text-v1'
 ROOT = Path(__file__).resolve().parent
@@ -258,7 +259,11 @@ def image_bytes(raw, *, transparent=False):
 
 
 def public_image(app, url):
-    if url.startswith('/static/') and not urlsplit(url).query:
+    asset = public_asset_key(getattr(app, 'SUPABASE_URL', ''),
+                             getattr(app, 'SUPABASE_PUBLIC_BUCKET', ''), url)
+    if asset and (uses_r2() or url.startswith(ASSET_ROUTE)):
+        raw = file_bucket(app, private=False).download(asset)
+    elif url.startswith('/static/') and not urlsplit(url).query:
         path = (ROOT / url.lstrip('/')).resolve()
         if not path.is_relative_to(ROOT / 'static'):
             raise ValueError('圖片路徑無效')
@@ -459,7 +464,7 @@ def store_generated(app,path,raw):
     if app.USE_SUPABASE:
         try:return app.upload_private_bytes(path,raw)
         except Exception as exc:
-            try:existing=app.SUPABASE.storage.from_(app.SUPABASE_PRIVATE_BUCKET).download(path)
+            try:existing=file_bucket(app, private=True).download(path)
             except Exception:raise ValueError('生產圖無法保存') from exc
             if existing!=raw:raise ValueError('生產圖保存衝突') from exc
             return path
@@ -479,7 +484,7 @@ def delete_order_sources(app, order):
     order_id=order['id']
     if not __import__('re').fullmatch(r'[A-Za-z0-9-]+',order_id):raise ValueError('訂單識別無效')
     if app.USE_SUPABASE:
-        bucket=app.SUPABASE.storage.from_(app.SUPABASE_PRIVATE_BUCKET)
+        bucket=file_bucket(app, private=True)
         for folder in ('sources','rendered'):
             prefix=f'orders/{order_id}/{folder}'
             while True:

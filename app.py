@@ -17,6 +17,9 @@ from ai_quota import (
     QUOTA_UNAVAILABLE_MESSAGE,
 )
 from commerce_store import CommerceError
+from object_storage import (
+    asset_url, bucket as file_bucket, rewrite_catalog_assets, uses_r2, valid_asset_key,
+)
 from io import BytesIO
 
 try:
@@ -222,11 +225,17 @@ def _cloud_get_json_versioned(key, local_file, default_data):
 
 
 def cloud_get_json_versioned(key, local_file, default_data):
-    return _cloud_get_json_versioned(key, local_file, default_data)
+    value, version = _cloud_get_json_versioned(key, local_file, default_data)
+    if uses_r2() and key in ('shop_data', 'assets', 'templates'):
+        value = rewrite_catalog_assets(SUPABASE_URL, SUPABASE_PUBLIC_BUCKET, value)
+    return value, version
 
 
 def cloud_get_json(key, local_file, default_data):
-    return _cloud_get_json_versioned(key, local_file, default_data)[0]
+    value = _cloud_get_json_versioned(key, local_file, default_data)[0]
+    if uses_r2() and key in ('shop_data', 'assets', 'templates'):
+        value = rewrite_catalog_assets(SUPABASE_URL, SUPABASE_PUBLIC_BUCKET, value)
+    return value
 
 
 def cloud_compare_and_swap_json(key, local_file, data, expected_version):
@@ -290,7 +299,9 @@ def no_cache_json(payload, status=200):
 
 
 def _supabase_public_url(path):
-    res = SUPABASE.storage.from_(SUPABASE_PUBLIC_BUCKET).get_public_url(path)
+    if uses_r2():
+        return asset_url(path)
+    res = file_bucket(sys.modules[__name__], private=False).get_public_url(path)
     if isinstance(res, str):
         return res
     if isinstance(res, dict):
@@ -299,7 +310,7 @@ def _supabase_public_url(path):
 
 
 def _supabase_signed_url(path, expires=3600):
-    res = SUPABASE.storage.from_(SUPABASE_PRIVATE_BUCKET).create_signed_url(path, expires)
+    res = file_bucket(sys.modules[__name__], private=True).create_signed_url(path, expires)
     if isinstance(res, dict):
         return res.get('signedURL') or res.get('signedUrl') or res.get('signed_url') or ''
     return ''
@@ -318,7 +329,7 @@ def upload_public_file(file_storage, folder):
     name = f'{folder}/{uuid.uuid4().hex}.{ext}'
     if USE_SUPABASE:
         try:
-            SUPABASE.storage.from_(SUPABASE_PUBLIC_BUCKET).upload(name, raw, file_options={'content-type': mime})
+            file_bucket(sys.modules[__name__], private=False).upload(name, raw, file_options={'content-type': mime})
             return _supabase_public_url(name)
         except Exception as exc:
             raise RuntimeError(f'圖片雲端上傳失敗：{exc}')
@@ -332,7 +343,7 @@ def upload_public_file(file_storage, folder):
 
 def upload_private_bytes(path, raw, mime='image/png'):
     if USE_SUPABASE:
-        SUPABASE.storage.from_(SUPABASE_PRIVATE_BUCKET).upload(path, raw, file_options={'content-type': mime})
+        file_bucket(sys.modules[__name__], private=True).upload(path, raw, file_options={'content-type': mime})
         return path
     filename = path.replace('/', '_')
     with open(os.path.join(SAVE_DIR, filename), 'wb') as f:
@@ -345,7 +356,7 @@ def delete_private_path(path):
         return True
     try:
         if USE_SUPABASE:
-            SUPABASE.storage.from_(SUPABASE_PRIVATE_BUCKET).remove([path])
+            file_bucket(sys.modules[__name__], private=True).remove([path])
         else:
             fp = os.path.join(SAVE_DIR, path)
             if os.path.exists(fp):
@@ -488,6 +499,31 @@ def _runpod_wait_for_result(job_id, deadline):
 @app.route('/')
 def home():
     return send_file('index.html')
+
+
+@app.route('/media/catalog/<path:filename>')
+def catalog_image(filename):
+    if not USE_SUPABASE or not valid_asset_key(filename):
+        return '', 404
+    try:
+        storage = file_bucket(sys.modules[__name__], private=False)
+        if uses_r2():
+            raw, mime = storage.read(filename)
+        else:
+            raw = storage.download(filename)
+            from PIL import Image
+            with Image.open(BytesIO(raw)) as image:
+                mime = Image.MIME.get(image.format, '')
+    except Exception as exc:
+        status = getattr(exc, 'response', {}).get('ResponseMetadata', {}).get('HTTPStatusCode')
+        if status != 404:
+            app.logger.warning('Catalog image read failed: %s', type(exc).__name__)
+        return '', 404 if status == 404 else 503
+    if mime not in ('image/png', 'image/jpeg', 'image/webp'):
+        return '', 415
+    response = send_file(BytesIO(raw), mimetype=mime, max_age=3600, etag=hashlib.sha256(raw).hexdigest())
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
 
 
 @app.route('/api/health')
@@ -1011,7 +1047,7 @@ def admin_order_file(order_id, kind):
         if USE_SUPABASE:
             filename = 'preview.png' if kind == 'preview' else 'print.png'
             storage_path = f'orders/{order_id}/{filename}'
-            raw = SUPABASE.storage.from_(SUPABASE_PRIVATE_BUCKET).download(storage_path)
+            raw = file_bucket(sys.modules[__name__], private=True).download(storage_path)
             if not raw:
                 return no_cache_json({'status':'error','msg':'找不到圖片'}, 404)
             resp = Response(raw, mimetype='image/png')

@@ -198,4 +198,8 @@ class OrderStorageCompatibilityTests(unittest.TestCase):
         self.assertIn(order['design_json']['objects'][0]['src'],self.bucket.files)
 
 
-if __name__=='__main__':unittest.main(verbosity=2)
+if __name__ == '__main__':
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(OrderStorageCompatibilityTests)
+    from test_object_storage import ObjectStorageTest
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ObjectStorageTest))
+    raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
