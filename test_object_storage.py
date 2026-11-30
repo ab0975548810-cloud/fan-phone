@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from PIL import Image
+from botocore.exceptions import ClientError
 
 import app
 from editable_stickers import public_image
@@ -81,6 +82,35 @@ class ObjectStorageTest(unittest.TestCase):
         self.client.list_objects_v2.assert_called_once_with(
             Bucket="customer-orders", Prefix="design-temp/", Delimiter="/", MaxKeys=20,
         )
+
+    def test_rollout_mirrors_writes_without_deleting_supabase_originals(self):
+        legacy = Mock()
+        store = R2Bucket(self.client, "customer-orders", legacy=legacy)
+        options = {"content-type": "image/png"}
+        store.upload("orders/test/print.png", self.png, options)
+        legacy.upload.assert_called_once_with("orders/test/print.png", self.png, file_options=options)
+        self.client.put_object.assert_called_once()
+        self.client.delete_objects.return_value = {}
+        store.remove(["orders/test/print.png"])
+        legacy.remove.assert_not_called()
+        self.client.delete_objects.assert_called_once()
+
+    def test_rollout_falls_back_only_for_a_missing_r2_object(self):
+        legacy = Mock()
+        legacy.download.return_value = self.png
+        store = R2Bucket(self.client, "customer-orders", legacy=legacy)
+        def error(status):
+            return ClientError({"ResponseMetadata": {"HTTPStatusCode": status}}, "GetObject")
+        self.client.get_object.side_effect = error(404)
+        self.assertEqual(store.read("orders/test/print.png"), (self.png, "image/png"))
+        self.client.head_object.side_effect = error(404)
+        self.assertIs(store.create_signed_url("orders/test/preview.png", 300),
+                      legacy.create_signed_url.return_value)
+        legacy.download.reset_mock()
+        self.client.get_object.side_effect = error(403)
+        with self.assertRaises(ClientError):
+            store.download("orders/test/print.png")
+        legacy.download.assert_not_called()
 
 
 if __name__ == "__main__":

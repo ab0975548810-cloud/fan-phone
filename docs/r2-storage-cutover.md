@@ -20,13 +20,13 @@ print artwork paths.
 2. Test with isolated orders, legacy public asset URLs, templates, pending image
    sources, 720 DPI artwork, admin preview authorization and fake printer
    downloads. Leave the production mode at its default until the checks pass.
-3. At cutover, briefly pause image-producing writes or use an isolated maintenance
-   window. Repeat the copy to reconcile changes since the initial inventory,
-   make sure all image consumers use the same backend and verify the first
-   organic order. Confirm production reads do not use the temporary copy
-   credential.
-4. Before R2 receives writes, rollback can restore the previous backend directly.
-   After R2 receives writes, keep the R2 data until new and changed object keys
-   have been reconciled back to Supabase. Do not flip the backend while new
-   orders depend on R2-only art. Keep the original objects until cutover
-   acceptance, a verified retained copy and explicit cleanup approval.
+3. Set `R2_ROLLBACK_MIRROR=true` when activating `FILE_STORAGE_BACKEND=r2`. The
+   site reads R2 first, uses Supabase only for a missing object, and saves
+   successful writes to both providers. Repeat the copy across the rollout
+   to reconcile writes from the retiring process. Verify the first organic
+   order and confirm the long-lived deployment uses its own scoped credential.
+4. While the mirror is active, switch back to `FILE_STORAGE_BACKEND=supabase`
+   to roll back. Keep the storage-aware app version to serve catalog URLs
+   already written by R2. After disabling the mirror, reconcile R2-only
+   writes before changing the backend. Retain Supabase objects until separate
+   cleanup approval.
