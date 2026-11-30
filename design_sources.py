@@ -11,6 +11,7 @@ from itsdangerous import URLSafeSerializer, BadSignature
 from flask import request, session
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
+from object_storage import bucket as file_bucket
 
 MAX_FILE_BYTES = 24 * 1024 * 1024  # multipart fits the unchanged 36 MB Flask gate
 TTL = 24 * 3600
@@ -50,7 +51,7 @@ def receipt(app, token, checkout_id):
 
 def read(app, path):
     if app.USE_SUPABASE:
-        return app.SUPABASE.storage.from_(app.SUPABASE_PRIVATE_BUCKET).download(path)
+        return file_bucket(app, private=True).download(path)
     return (Path(app.SAVE_DIR)/path).read_bytes()
 
 
@@ -66,7 +67,7 @@ def cleanup_expired(app, now=None):
     """Bounded oldest-first janitor; touches only expired temporary source namespace."""
     now=int(time.time() if now is None else now)
     if app.USE_SUPABASE:
-        bucket=app.SUPABASE.storage.from_(app.SUPABASE_PRIVATE_BUCKET)
+        bucket=file_bucket(app, private=True)
         folders=bucket.list(PREFIX, {'limit':20,'sortBy':{'column':'name','order':'asc'}})
         for folder in folders:
             name=folder['name']
@@ -103,7 +104,7 @@ def cleanup_pending(app,now):
     """Retry failed storage deletions and unknown DB commits after durable expiration."""
     paths=[]
     if app.USE_SUPABASE:
-        bucket=app.SUPABASE.storage.from_(app.SUPABASE_PRIVATE_BUCKET)
+        bucket=file_bucket(app, private=True)
         for row in bucket.list('design-cleanup',{'limit':20,'sortBy':{'column':'name','order':'asc'}}):
             name=row['name']
             if name.isdigit() and int(name)<=now:

@@ -8,6 +8,7 @@ import time
 from collections import OrderedDict
 from urllib.parse import urlparse
 from flask import request, Response
+from object_storage import bucket as file_bucket, public_asset_key, uses_r2
 
 _INSTALLED = False
 _CACHE = OrderedDict()
@@ -82,24 +83,29 @@ def install(app_module):
                 raw, content_type = hit
                 return _response(raw, content_type, require_admin)
 
-            upstream = requests_lib.get(url, timeout=15)
-            if upstream.status_code < 200 or upstream.status_code >= 300:
-                return no_cache_json({'status': 'error', 'msg': f'圖片讀取失敗（HTTP {upstream.status_code}）'}, 502)
+            key = public_asset_key(supabase_url, app_module.SUPABASE_PUBLIC_BUCKET, url) if uses_r2() else None
+            if key:
+                raw, content_type = file_bucket(app_module, private=False).read(key)
+            else:
+                upstream = requests_lib.get(url, timeout=15)
+                if not 200 <= upstream.status_code < 300:
+                    return no_cache_json({'status': 'error', 'msg': f'圖片讀取失敗（HTTP {upstream.status_code}）'}, 502)
+                raw = upstream.content
+                content_type = upstream.headers.get('content-type')
 
-            raw = upstream.content or b''
             if not raw:
                 return no_cache_json({'status': 'error', 'msg': '圖片內容是空的'}, 502)
             if len(raw) > 18 * 1024 * 1024:
                 return no_cache_json({'status': 'error', 'msg': '圖片超過 18MB'}, 413)
 
-            content_type = str(upstream.headers.get('content-type') or '').split(';', 1)[0].lower()
+            content_type = str(content_type or '').split(';', 1)[0].lower()
             if content_type not in ('image/png', 'image/jpeg', 'image/webp'):
                 return no_cache_json({'status': 'error', 'msg': '圖片格式不支援'}, 415)
 
             _cache_put(url, raw, content_type)
             return _response(raw, content_type, require_admin)
         except Exception as exc:
-            print('[TEMPLATE] asset proxy error:', repr(exc), flush=True)
+            app.logger.warning('Template asset proxy failed: %s', type(exc).__name__)
             return no_cache_json({'status': 'error', 'msg': '模板圖片讀取失敗'}, 502)
 
     @app.route('/api/admin/template_asset_proxy', methods=['GET'])

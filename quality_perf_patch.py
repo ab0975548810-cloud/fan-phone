@@ -2,6 +2,7 @@
 import os
 import uuid
 from io import BytesIO
+from object_storage import bucket as file_bucket
 
 _INSTALLED = False
 
@@ -28,7 +29,7 @@ def install(app_module):
     def _upload_bytes(raw, mime, folder, ext):
         name = f'{folder}/{uuid.uuid4().hex}.{ext}'
         if app_module.USE_SUPABASE:
-            app_module.SUPABASE.storage.from_(app_module.SUPABASE_PUBLIC_BUCKET).upload(
+            file_bucket(app_module, private=False).upload(
                 name, raw, file_options={'content-type': mime}
             )
             return app_module._supabase_public_url(name)
