@@ -68,7 +68,7 @@
   const api=async(path,data)=>{const binary=data instanceof FormData;const r=await fetch(root+path,{method:'POST',headers:binary?{'X-Order-Design':'1'}:{'Content-Type':'application/json','X-Order-Design':'1'},body:binary?data:JSON.stringify(data||{})});if(r.status===413)throw Error('修改內容超過上傳容量，請減少新增圖片後再儲存');const j=await r.json();if(!r.ok||j.status!=='success')throw Error(j.msg||'操作失敗，原圖未變更');return j;};
   const status=message=>{document.getElementById('pixel-status').textContent=message;};
   window.submitOrder=()=>toast('修補模式不建立銷售訂單');window.confirmDesignToCart=()=>save();
-  window.openPreview=()=>compare();
+  window.openPreview=()=>save(true);
   window.startNewDesign=()=>false;
   // Native bitmap repair has no catalog mask. The server enforces V1 alpha.
   window.applyCaseBoundaryClip=()=>{if(typeof canvas!=='undefined'&&canvas)canvas.clipPath=null;};
@@ -206,9 +206,7 @@
       settings.forEach(([o,v,c])=>o.set({visible:v,objectCaching:c}));canvas.requestRenderAll();
     }
   }
-  async function save(){
-    if(busy)return;busy=true;
-    try{
+  async function saveDraft(){
       await ensureCanvasFonts();canvas.discardActiveObject();
       clearTimeout(historyTimer);recordHistory();
       const submitted=generation, objects=canvas.getObjects().slice(), design=work.design;
@@ -246,7 +244,23 @@
         reportRecovery();
       }
       status('V'+work.version+' 已保存；V1 原圖未變更'+(work.design.proof?.alphaExpansion?'；此版移至原透明區，僅可保存／比較，禁止送印':'；尚未送印')+(dirty?'；另有尚未保存的修改':''));
-    }catch(e){status(e.message);}finally{busy=false;}
+  }
+  async function save(sendNow=false){
+    if(!work||!recoveryReady||busy)return;
+    if(sendNow&&!dirty&&work.version<2){status('請先修改設計');return;}
+    busy=true;
+    const buttons=[document.getElementById('pixel-save'),document.querySelector('#page-editor .done')];
+    buttons.forEach(button=>button.disabled=true);
+    try{
+      if(dirty||!sendNow)await saveDraft();
+      if(!sendNow)return;
+      if(dirty)throw Error('儲存期間設計又有變更，請按「完成」儲存最新修改');
+      status('V'+work.version+' 已儲存，正在確認瑞印任務…');
+      const result=await BenfuwanRevisionReview.finish(order,work);
+      status('V'+result.version+' 傳送成功 · 瑞印任務編號 '+result.vendorTaskId+(dirty?'；仍有未儲存的修改':''));
+      if(!dirty)BenfuwanRevisionReview.returnToOrders(order,result);
+    }catch(e){status((sendNow&&work.version>=2&&!dirty?'V'+work.version+' 已儲存。 ':'')+e.message);}
+    finally{busy=false;buttons.forEach(button=>button.disabled=false);}
   }
   async function compare(){
     if(!work||busy)return;
@@ -257,11 +271,12 @@
     catch(e){status(e.message);}
   }
   async function boot(){
+    const finish=document.querySelector('#page-editor .done');finish.disabled=true;
     const style=document.createElement('style');style.textContent='#pixel-tools{padding:8px;background:#fff3db;font-size:12px;flex:0 0 auto;max-height:34vh;overflow:auto}#pixel-tools button,#pixel-compare button{min-height:44px;margin:4px;max-width:100%}#pixel-compare{max-width:95vw;max-height:90vh;overflow:auto}#pixel-compare input{font-size:16px;min-height:44px;max-width:100%}.pixel-pair{display:flex;gap:8px}.pixel-pair a{width:50%;min-width:0;text-align:center}.pixel-pair img{display:block;width:100%;height:45vh;object-fit:contain;background:repeating-conic-gradient(#ddd 0% 25%,#fff 0% 50%) 0/12px 12px}';document.head.append(style);
     const tools=document.createElement('div');tools.id='pixel-tools';tools.innerHTML='<strong>原生產圖像素修補</strong><p>點選獨立圖案，或沿相連素材的邊緣圈選，再拖曳調整位置。</p><p id="pixel-status" role="status">正在讀取原生產圖…</p><p id="pixel-recovery" aria-live="polite"></p>';
     document.querySelector('#page-editor > .top').after(tools);
     style.textContent+='#page-editor #canvas-shell{border-radius:0!important}#page-editor #safe-guide,#page-editor #phone-mask{display:none!important}';
-    tools.append(button('儲存修改','pixel-save',save),button('V1／V2 比較與確認','pixel-review',compare));
+    tools.append(button('儲存草稿','pixel-save',()=>save()),button('版本紀錄','pixel-review',compare));
     tools.append(button('點選原圖素材（提取成圖層）','pixel-extract',()=>{if(!work||busy)return;contour=null;manualSelecting=false;firstCorner=null;selecting=!selecting;updateSelectionMode();status(selecting?'請點一下原始圖案。再次按此鍵取消。':'已取消原圖選取。');}));
     tools.append(button('手動框選素材（點兩個角落）','pixel-rectangle',()=>{if(!work||busy)return;contour=null;manualSelecting=!manualSelecting;selecting=false;firstCorner=null;updateSelectionMode();status(manualSelecting?'請依序點選圖案範圍的左上、右下兩角；可能會切到相鄰圖案，需人工檢查。':'已取消手動框選。');}));
     tools.append(button('沿輪廓點選','pixel-contour',()=>{
@@ -298,7 +313,7 @@
       try{recovered=await restoreDraft(work);}
       catch(e){recoveryUnavailable=true;reportRecovery();emit('checkpoint-error',{cause:e.name});}
       for(const name of ['applyTemplate','applyTemplateById','setBackgroundColor'])if(typeof window[name]==='function')window[name]=()=>toast('像素修補不套用模板或整張背景，請新增局部遮蓋');
-      window.openPreview=compare;window.confirmDesignToCart=save;
+      window.openPreview=()=>save(true);window.confirmDesignToCart=()=>save();
       const rehydrate=window.rehydrateCanvas;
       window.rehydrateCanvas=function(){
         const result=rehydrate.apply(this,arguments);
@@ -325,6 +340,7 @@
       for(const field of ['pixelErase','pixelExtractionMask','pixelExtractionBounds','pixelExtractionMaskKey'])if(!CUSTOM_PROPS.includes(field))CUSTOM_PROPS.push(field);
       historyStack=[];historyIndex=-1;
       window.rehydrateCanvas();dirty=recovered;recordHistory(true);recoveryReady=true;
+      finish.disabled=false;
       if(recovered)durableGeneration=generation;
       if(recovered||recoveryUnavailable)reportRecovery();
       for(const name of ['undoCanvas','redoCanvas']){

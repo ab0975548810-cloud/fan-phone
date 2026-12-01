@@ -103,7 +103,7 @@ def run():
             assert page.evaluate('canvas.getObjects().find(o=>o.pixelExtractionBounds).angle')==27
             page.locator('#pixel-review').click()
             wait(page,"Array.from(document.querySelectorAll('#pixel-compare img')).length===2 && Array.from(document.querySelectorAll('#pixel-compare img')).every(im=>im.naturalHeight===1200)")
-            assert page.locator('#pixel-confirm').is_disabled()
+            assert not page.locator('#pixel-compare input').count()
             page.keyboard.press('Escape')
             wait(page,"!document.querySelector('#pixel-compare')")
             assert not errors,errors

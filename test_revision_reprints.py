@@ -85,7 +85,60 @@ class RevisionReprintTests(unittest.TestCase):
         with mock.patch.dict(os.environ,{'ORDER_PIXEL_REPRINT_ENABLED':'true'}):
             self.assertEqual(self.client.post(root+'/review',headers=HEAD,json=self.payload(result.json)).status_code,422)
             self.assertEqual(self.client.post(root+'/confirm',headers=HEAD,json=self.payload(result.json)).status_code,422)
+            self.assertEqual(self.client.post(root+'/finish',headers=HEAD,json=self.payload(result.json)).status_code,422)
         self.assertEqual(self.fx.fixture.fake.calls,[])
+
+    def test_finish_retries_definitive_failure_on_the_same_job(self):
+        order,source=self.prepare()
+        saved=self.revised(order)
+        payload={key:saved[key] for key in ('version','hash')}
+        route=f'/api/admin/order-design/{order}/revision/finish'
+        self.assertEqual(app.app.test_client().post(route,headers=HEAD,json=payload).status_code,401)
+        with mock.patch.dict(os.environ,{'ORDER_PIXEL_REPRINT_ENABLED':'false'}):
+            self.assertEqual(self.client.post(route,headers=HEAD,json=payload).status_code,422)
+        fake=self.fx.fixture.fake
+        receive='/api/Device/receiveTask'
+        finance=copy.deepcopy(app.commerce.read())
+        with mock.patch.dict(os.environ,{'ORDER_PIXEL_REPRINT_ENABLED':'true'}):
+            self.assertEqual(self.client.post(route,json=payload).status_code,403)
+            fake.responses[receive]={'code':3,'msg':'fixture rejected'}
+            failed=self.client.post(route,headers=HEAD,json=payload)
+            self.assertEqual(failed.json['code'],'VENDOR_REJECTED',failed.json)
+            prepared=app.print_center.store.jobs_for_order(order)
+            self.assertEqual(len(prepared),2)
+            fake.responses[receive]={'code':0,'data':{'taskid':'fixture-safe-retry','status':0}}
+            result=self.client.post(route,headers=HEAD,json=payload)
+            self.assertEqual(result.status_code,200,result.json)
+            self.assertEqual(result.json['vendorTaskId'],'fixture-safe-retry')
+            self.assertEqual(self.client.post(route,headers=HEAD,json=payload).json,result.json)
+        self.assertEqual([path for path,_ in fake.calls],[receive,receive])
+        self.assertEqual(fake.calls[0][1]['order_id'],fake.calls[1][1]['order_id'])
+        self.assertEqual(len(app.print_center.store.jobs_for_order(order)),2)
+        self.assertEqual(len(app.order_designs.rows(order)),2)
+        self.assertEqual(app.print_center.store.job(source['id']),source)
+        self.assertEqual(app.commerce.read(),finance)
+
+    def test_finish_queries_unknown_result_without_resending(self):
+        order,_=self.prepare('camera_film')
+        saved=self.revised(order)
+        payload={key:saved[key] for key in ('version','hash')}
+        route=f'/api/admin/order-design/{order}/revision/finish'
+        fake=self.fx.fixture.fake
+        receive='/api/Device/receiveTask'
+        lookup='/api/Device/getAllTasks'
+        fake.timeout_paths.add(receive)
+        with mock.patch.dict(os.environ,{'ORDER_PIXEL_REPRINT_ENABLED':'true'}):
+            first=self.client.post(route,headers=HEAD,json=payload)
+            self.assertEqual(first.json['code'],'RECONCILE_REQUIRED',first.json)
+            attempt=fake.calls[0][1]['order_id']
+            fake.responses[lookup]={'code':0,'data':{'list':[]}}
+            missing=self.client.post(route,headers=HEAD,json=payload)
+            self.assertEqual(missing.json['code'],'RECONCILE_REQUIRED',missing.json)
+            fake.responses[lookup]={'code':0,'data':{'list':[{'order_id':attempt,'taskid':'fixture-found','status':0}]}}
+            recovered=self.client.post(route,headers=HEAD,json=payload)
+            self.assertEqual(recovered.json['vendorTaskId'],'fixture-found',recovered.json)
+            self.assertEqual(self.client.post(route,headers=HEAD,json=payload).json,recovered.json)
+        self.assertEqual([path for path,_ in fake.calls],[receive,lookup,lookup])
 
     def test_multilayer_archived_revision_reseals_only_validated_frozen_policy(self):
         import test_multilayer_templates as templates

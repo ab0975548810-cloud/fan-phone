@@ -39,29 +39,47 @@
   // This tab never reads or writes the customer's local cart/draft database.
   window.idbGet=async()=>null;window.idbSet=async()=>{};window.idbDel=async()=>{};
   window.submitOrder=()=>toast('此處只保存設計修改，不建立銷售訂單');
-  window.confirmDesignToCart=save;
+  window.confirmDesignToCart=()=>save();
+  window.openPreview=()=>save(true);
   window.startNewDesign=()=>false;
   window.navBack=()=>{if(document.querySelector('#page-preview.active'))navigate('page-editor');else location.href='/admin';};
-  window.addEventListener('beforeunload',event=>{if(ready){event.preventDefault();event.returnValue='';}});
+  window.addEventListener('beforeunload',event=>{if(ready&&dirty){event.preventDefault();event.returnValue='';}});
   async function api(path,body){
     const r=await fetch(root+path,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-Order-Design':'1'},body:JSON.stringify(body||{})});
     const data=await r.json();if(!r.ok||data.status!=='success')throw Error(data.msg||'設計服務暫時無法使用');return data;
   }
-  async function save(){
+  async function save(sendNow=false){
     if(!work||saving||!ready)return;
-    saving=true;let uploaded=null;
-    const button=document.getElementById('order-design-save');button.disabled=true;
+    clearTimeout(historyTimer);recordHistory();
+    if(sendNow&&!dirty&&work.version<2){toast('請先修改設計');return;}
+    saving=true;
+    const buttons=[document.getElementById('order-design-save'),document.querySelector('#page-editor .done')];
+    const status=document.getElementById('order-design-status');
+    buttons.forEach(button=>button.disabled=true);
     try{
-      const submitted=generation;
-      const design=await serialize();uploaded=await BenfuwanDesignSources.prepare(design);
-      const result=await api('/save',{work:work.work,design:uploaded});
-      document.getElementById('order-design-status').textContent=`V${result.version} 草稿已保存；原生產圖未變更`;
-      toast(result.msg);
-      // The append response binds the next edit to exactly this saved version.
-      // No second network request can strand the editor or adopt another staff member's version.
-      work={...work,version:result.version,hash:result.hash,work:result.work};dirty=generation!==submitted;
-    }catch(error){toast(error.message);document.getElementById('order-design-status').textContent=error.message;}
-    finally{if(uploaded)await BenfuwanDesignSources.release(uploaded);saving=false;button.disabled=false;}
+      if(dirty||!sendNow){
+        const submitted=generation;
+        status.textContent='正在儲存設計並輸出 720 DPI 生產圖…';
+        let uploaded=null;
+        try{
+          const design=await serialize();uploaded=await BenfuwanDesignSources.prepare(design);
+          const result=await api('/save',{work:work.work,design:uploaded});
+          work={...work,version:result.version,hash:result.hash,work:result.work};
+          dirty=generation!==submitted;
+        }finally{if(uploaded)await BenfuwanDesignSources.release(uploaded);}
+        status.textContent=`V${work.version} 草稿已保存；原生產圖未變更`;
+      }
+      if(!sendNow)return;
+      if(dirty)throw Error('儲存期間設計又有變更，請按「完成」儲存最新修改');
+      status.textContent=`V${work.version} 已儲存，正在確認瑞印任務…`;
+      const result=await BenfuwanRevisionReview.finish(orderId,work);
+      status.textContent=`V${result.version} 傳送成功 · 瑞印任務編號 ${result.vendorTaskId}`;
+      if(!dirty)BenfuwanRevisionReview.returnToOrders(orderId,result);
+      else status.textContent+='；仍有未儲存的修改';
+    }catch(error){
+      status.textContent=(sendNow&&work.version>=2&&!dirty?`V${work.version} 已儲存。 `:'')+error.message;
+      toast(status.textContent);
+    }finally{saving=false;buttons.forEach(button=>button.disabled=false);}
   }
   async function compare(){
     if(!work||saving||!ready)return;
@@ -71,11 +89,12 @@
     catch(error){toast(error.message);document.getElementById('order-design-status').textContent=error.message;}
   }
   async function boot(){
+    const finish=document.querySelector('#page-editor .done');finish.disabled=true;
     const panel=document.createElement('div');panel.id='order-design-banner';
-    panel.innerHTML='<strong>訂單設計修改</strong> <span id="order-design-status" role="status">正在驗證原始設計…</span><button id="order-design-save" disabled>儲存修改</button><button id="order-design-review" disabled>V1／V2 比較與確認</button>';
+    panel.innerHTML='<strong>訂單設計修改</strong> <span id="order-design-status" role="status">正在驗證原始設計…</span><button id="order-design-save" disabled>儲存草稿</button><button id="order-design-review" disabled>版本紀錄</button>';
     const style=document.createElement('style');style.textContent='#order-design-banner{background:#fff3db;padding:8px;font-size:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}#order-design-save{margin-left:auto;min-height:40px;border:1px solid #ad4770;background:white;border-radius:12px;color:#ad4770;padding:6px 12px}#page-editor .topbar{flex-wrap:wrap}';document.head.append(style);
     document.querySelector('#page-editor > .top')?.after(panel);
-    document.getElementById('order-design-save').onclick=save;
+    document.getElementById('order-design-save').onclick=()=>save();
     document.getElementById('order-design-review').onclick=compare;
     try{
       work=await api('/open');await loadAll();const d=work.design,p=d.production,c=d.editorContext||{};
@@ -98,10 +117,17 @@
       await BenfuwanPrintMask.ensureClip(canvas,ctx.printLineUrl);
       restoringHistory=false;historyStack=[];historyIndex=-1;recordHistory(true);renderLayerList();canvas.renderAll();
       window.BenfuwanEditorAccess?.fitCanvas?.();
-      ready=true;document.getElementById('order-design-save').disabled=false;
+      ready=true;finish.disabled=false;document.getElementById('order-design-save').disabled=false;
       document.getElementById('order-design-review').disabled=false;
       const changed=()=>{dirty=true;generation++;};
       for(const event of ['object:added','object:removed','object:modified','text:changed'])canvas.on(event,changed);
+      const record=window.recordHistory;
+      window.recordHistory=function(...args){
+        const previous=historyStack[historyIndex];
+        const result=record.apply(this,args);
+        if(historyStack[historyIndex]!==previous)changed();
+        return result;
+      };
       document.getElementById('order-design-status').textContent=`訂單 ${orderId} · 正在編輯 V${work.version} 的獨立副本，尚未儲存${d.remakeNotice?' · '+d.remakeNotice:''}`;
       const previewSave=document.querySelector('.preview-buttons .primary');if(previewSave)previewSave.textContent='儲存修改（不送印）';
     }catch(error){

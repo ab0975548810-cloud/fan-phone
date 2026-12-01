@@ -7,6 +7,8 @@ from playwright.sync_api import sync_playwright
 from werkzeug.serving import make_server
 import test_pixel_orders as fixtures
 from test_order_design_browser import wait
+from admin_perf_patch import install as install_admin_perf
+install_admin_perf(fixtures.app)
 
 def run():
     with sync_playwright() as p:
@@ -48,7 +50,14 @@ def run():
                 assert page.evaluate('canvas.backgroundImage.selectable===false && !canvas.clipPath'),page.evaluate('({selectable:canvas.backgroundImage?.selectable,clip:canvas.clipPath?.toObject()})')
                 # Hidden additions must not appear in the final PNG, including below the edited region.
                 page.evaluate("()=>{canvas.add(new fabric.Rect({left:0,top:canvas.height*.8,width:canvas.width,height:canvas.height*.2,fill:'red',visible:false}));}")
-                page.locator('#pixel-save').click();wait(page,"document.querySelector('#pixel-status').textContent.includes('V2 已保存')",60000)
+                fx.fx.fake.responses['/api/Device/receiveTask']={'code':0,'data':{'taskid':'pixel-browser-'+str(size[0]),'status':0}}
+                with page.expect_response(lambda response: response.url.endswith('/revision/finish'),timeout=140000) as sent:
+                    page.locator('#page-editor .done').click()
+                assert sent.value.ok,sent.value.json()
+                page.wait_for_url(base+'/admin',timeout=30000)
+                notice=page.locator('#bf-order-revision-sent')
+                notice.wait_for()
+                assert 'pixel-browser-'+str(size[0]) in notice.inner_text()
                 versions=app.order_designs.rows(fx.order);d=versions[-1]['document']
                 out=Image.open(io.BytesIO(fixtures.app.print_center._download_artwork(d['outputPath'])))
                 before=Image.open(io.BytesIO(raw));assert out.size==size and abs(out.info['dpi'][0]-720)<.1
@@ -59,18 +68,15 @@ def run():
                 c.close();c=context(1280);page=c.new_page();page.goto(base+'/admin/order-design/'+fx.order+'?pixel=1')
                 wait(page,"document.querySelector('#pixel-status')?.textContent.includes('正在編輯 V2')")
                 assert page.evaluate('canvas.getObjects().length')==6
-                page.locator('#pixel-review').click();page.locator('#pixel-reason').fill('隔離像素修補測試');page.locator('#pixel-cost').fill('12.50')
+                page.locator('#pixel-review').click();page.locator('#pixel-compare').wait_for()
                 page.screenshot(path=str(evidence/(browser.browser_type.name+'-'+str(size[0])+'-compare.png')))
-                page.locator('#pixel-confirm').click();wait(page,"document.querySelector('#pixel-send')?.disabled===false")
-                assert fx.fx.fake.calls==[]
-                fx.fx.fake.responses['/api/Device/receiveTask']={'code':0,'data':{'taskid':'pixel-browser-'+str(size[0]),'status':0}}
-                page.on('dialog',lambda d:d.accept());page.locator('#pixel-send').click();wait(page,"document.querySelector('#pixel-compare').textContent.includes('QUEUED')")
-                assert len(fx.fx.fake.calls)==1
+                assert not page.locator('#pixel-compare input').count()
+                assert [path for path,_ in fx.fx.fake.calls]==['/api/Device/receiveTask']
                 assert app.commerce.store.order(fx.order)==order and app.commerce.read()==finance
                 assert app.print_center.store.job(fx.source['id'])==original_job
                 assert not errors,errors
                 page.screenshot(path=str(evidence/(browser.browser_type.name+'-'+str(size[0])+'.png')))
-                c.close();print('PIXEL_REPAIR_NATIVE_RGBA_V2_COMPARE_REPRINT_OK',browser.browser_type.name,size,flush=True)
+                c.close();print('PIXEL_REPAIR_NATIVE_RGBA_V2_FINISH_REPRINT_OK',browser.browser_type.name,size,flush=True)
             finally:server.shutdown();server.server_close();fx.doCleanups()
         browser.close()
 

@@ -1,14 +1,13 @@
 """Atomic version approval and independent reprint; never dispatches a vendor call."""
 import json
 import uuid
-from order_designs import digest
 from print_store import ACTIVE_STATES, BOOL_COLUMNS, utcnow
-from pixel_order_designs import FIELDS, artwork_document
+from pixel_order_designs import FIELDS, artwork_document, revision_request_key
 
 
 def authorize(app, order_id, revision, actor, reason, cost):
     store=app.print_center.store;d=artwork_document(revision['document'])
-    key='pixel-'+digest([order_id,revision['version'],revision['content_hash']])[:64]
+    key=revision_request_key(order_id,revision)
     args={'p_order':order_id,'p_version':revision['version'],'p_hash':revision['content_hash'],
           'p_key':key,'p_actor':actor,'p_reason':reason,'p_cost':cost}
     if app.USE_SUPABASE:return app.SUPABASE.rpc('approve_pixel_reprint',args).execute().data
