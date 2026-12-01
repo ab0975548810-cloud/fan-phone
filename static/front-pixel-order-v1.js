@@ -68,7 +68,7 @@
   const api=async(path,data)=>{const binary=data instanceof FormData;const r=await fetch(root+path,{method:'POST',headers:binary?{'X-Order-Design':'1'}:{'Content-Type':'application/json','X-Order-Design':'1'},body:binary?data:JSON.stringify(data||{})});if(r.status===413)throw Error('修改內容超過上傳容量，請減少新增圖片後再儲存');const j=await r.json();if(!r.ok||j.status!=='success')throw Error(j.msg||'操作失敗，原圖未變更');return j;};
   const status=message=>{document.getElementById('pixel-status').textContent=message;};
   window.submitOrder=()=>toast('修補模式不建立銷售訂單');window.confirmDesignToCart=()=>save();
-  window.openPreview=()=>save(true);
+  window.openPreview=()=>compare();
   window.startNewDesign=()=>false;
   // Native bitmap repair has no catalog mask. The server enforces V1 alpha.
   window.applyCaseBoundaryClip=()=>{if(typeof canvas!=='undefined'&&canvas)canvas.clipPath=null;};
@@ -272,6 +272,7 @@
   }
   async function boot(){
     const finish=document.querySelector('#page-editor .done');finish.disabled=true;
+    finish.onclick=()=>save(true);
     const style=document.createElement('style');style.textContent='#pixel-tools{padding:8px;background:#fff3db;font-size:12px;flex:0 0 auto;max-height:34vh;overflow:auto}#pixel-tools button,#pixel-compare button{min-height:44px;margin:4px;max-width:100%}#pixel-compare{max-width:95vw;max-height:90vh;overflow:auto}#pixel-compare input{font-size:16px;min-height:44px;max-width:100%}.pixel-pair{display:flex;gap:8px}.pixel-pair a{width:50%;min-width:0;text-align:center}.pixel-pair img{display:block;width:100%;height:45vh;object-fit:contain;background:repeating-conic-gradient(#ddd 0% 25%,#fff 0% 50%) 0/12px 12px}';document.head.append(style);
     const tools=document.createElement('div');tools.id='pixel-tools';tools.innerHTML='<strong>原生產圖像素修補</strong><p>點選獨立圖案，或沿相連素材的邊緣圈選，再拖曳調整位置。</p><p id="pixel-status" role="status">正在讀取原生產圖…</p><p id="pixel-recovery" aria-live="polite"></p>';
     document.querySelector('#page-editor > .top').after(tools);
@@ -313,7 +314,7 @@
       try{recovered=await restoreDraft(work);}
       catch(e){recoveryUnavailable=true;reportRecovery();emit('checkpoint-error',{cause:e.name});}
       for(const name of ['applyTemplate','applyTemplateById','setBackgroundColor'])if(typeof window[name]==='function')window[name]=()=>toast('像素修補不套用模板或整張背景，請新增局部遮蓋');
-      window.openPreview=()=>save(true);window.confirmDesignToCart=()=>save();
+      window.openPreview=compare;window.confirmDesignToCart=()=>save();
       const rehydrate=window.rehydrateCanvas;
       window.rehydrateCanvas=function(){
         const result=rehydrate.apply(this,arguments);

@@ -40,7 +40,6 @@
   window.idbGet=async()=>null;window.idbSet=async()=>{};window.idbDel=async()=>{};
   window.submitOrder=()=>toast('此處只保存設計修改，不建立銷售訂單');
   window.confirmDesignToCart=()=>save();
-  window.openPreview=()=>save(true);
   window.startNewDesign=()=>false;
   window.navBack=()=>{if(document.querySelector('#page-preview.active'))navigate('page-editor');else location.href='/admin';};
   window.addEventListener('beforeunload',event=>{if(ready&&dirty){event.preventDefault();event.returnValue='';}});
@@ -90,6 +89,7 @@
   }
   async function boot(){
     const finish=document.querySelector('#page-editor .done');finish.disabled=true;
+    finish.onclick=()=>save(true);
     const panel=document.createElement('div');panel.id='order-design-banner';
     panel.innerHTML='<strong>訂單設計修改</strong> <span id="order-design-status" role="status">正在驗證原始設計…</span><button id="order-design-save" disabled>儲存草稿</button><button id="order-design-review" disabled>版本紀錄</button>';
     const style=document.createElement('style');style.textContent='#order-design-banner{background:#fff3db;padding:8px;font-size:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}#order-design-save{margin-left:auto;min-height:40px;border:1px solid #ad4770;background:white;border-radius:12px;color:#ad4770;padding:6px 12px}#page-editor .topbar{flex-wrap:wrap}';document.head.append(style);
