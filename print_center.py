@@ -1349,11 +1349,72 @@ class PrintService:
         return {"action": "prepare" if not latest else ("send" if latest["state"] == "PREPARED" else "retry"),
                 "job_id": latest["id"] if latest else None}
 
+    def _revision_print_data(self, order_ids, jobs):
+        from order_designs import Revisions
+
+        versions = {}
+        for row in Revisions(self.app).version_metadata(order_ids):
+            output_sha = (row["pixel_sha"] if row["mode"] == "pixel-v1" else
+                          row["layered_sha"] if row["layered_mode"] == "layered-v1" else None)
+            public = {"version": row["version"], "saved_at": row["created_at"]}
+            if output_sha:
+                base = f"/api/admin/order-design/{row['order_id']}/revision/assets/{row['version']}"
+                public.update(preview_url=f"{base}/outputPreview", production_url=f"{base}/outputPath")
+            versions.setdefault(row["order_id"], {})[row["version"]] = (row["content_hash"], output_sha, public)
+        audits = self.store.revision_authorizations([job["id"] for job in jobs if job.get("manual_independent")])
+        job_versions = {}
+        for job in jobs:
+            audit = audits.get(job["id"])
+            if not audit:
+                continue
+            version = audit.get("version")
+            record = versions.get(job["order_id"], {}).get(version) if type(version) is int else None
+            if record and record[0] == audit["versionHash"] and record[1] and record[1] == job.get("artwork_sha256"):
+                job_versions[job["id"]] = version
+        public_versions = {order_id: [record[2] for record in history.values()]
+                           for order_id, history in versions.items()}
+        return public_versions, job_versions
+
+    @staticmethod
+    def _order_card_job(job, versions):
+        if not job:
+            return None
+        fields = ("id", "attempt_no", "state", "manual_independent", "vendor_taskid",
+                  "vendor_raw_status", "created_at", "sent_at", "last_reconciled_at",
+                  "reconcile_count", "ambiguous_operation", "started_at", "completed_at", "last_error")
+        return {**{field: job.get(field) for field in fields},
+                "profile_complete": bool(job.get("profile_complete")),
+                "version": versions.get(job["id"]),
+                "state_label": STATE_LABELS.get(job.get("state"), "未知")}
+
+    def order_print_history(self, order_id):
+        self._order(order_id)
+        attempts = self.store.jobs_for_orders([order_id])
+        versions, job_versions = self._revision_print_data([order_id], attempts)
+        return {"versions": versions.get(order_id, []),
+                "attempts": [self._order_card_job(job, job_versions) for job in attempts]}
+
+    def recent_revision_order(self):
+        seen = set()
+        offset, limit = 0, 20
+        while True:
+            jobs = self.store.recent_revision_sends(offset, limit)
+            for job in jobs:
+                order_id = job["order_id"]
+                if order_id not in seen and self.app.commerce.store.order(order_id):
+                    return order_id
+                seen.add(order_id)
+            if len(jobs) < limit:
+                return None
+            offset += limit
+
     def order_summaries(self, order_ids):
         """Read-only batch overview for the order cards; no vendor requests."""
         ids = list(dict.fromkeys(str(value) for value in order_ids))
         attempts = self.store.jobs_for_orders(ids)
+        versions, job_versions = self._revision_print_data(ids, attempts)
         latest = {}
+        last_sent = {}
         physical = set()
         for job in attempts:
             order_id = str(job.get("order_id") or "")
@@ -1362,25 +1423,18 @@ class PrintService:
             prior = latest.get(order_id)
             if not prior or int(job.get("attempt_no") or 0) > int(prior.get("attempt_no") or 0):
                 latest[order_id] = job
+            sent = last_sent.get(order_id)
+            observed = job.get("sent_at") or job.get("last_reconciled_at")
+            if job.get("vendor_taskid") and observed and (not sent or observed > (sent.get("sent_at") or sent["last_reconciled_at"])):
+                last_sent[order_id] = job
         result = {}
         for order_id in ids:
-            job = latest.get(order_id)
+            revisions = [row for row in versions.get(order_id, []) if row["version"] > 1]
             result[order_id] = {
-                "job": ({
-                    "id": job["id"], "attempt_no": job.get("attempt_no"),
-                    "state": job.get("state"),
-                    "state_label": STATE_LABELS.get(job.get("state"), "未知"),
-                    "profile_complete": bool(job.get("profile_complete")),
-                    "vendor_taskid": job.get("vendor_taskid"),
-                    "vendor_raw_status": job.get("vendor_raw_status"),
-                    "sent_at": job.get("sent_at"),
-                    "last_reconciled_at": job.get("last_reconciled_at"),
-                    "reconcile_count": job.get("reconcile_count"),
-                    "ambiguous_operation": job.get("ambiguous_operation"),
-                    "started_at": job.get("started_at"),
-                    "completed_at": job.get("completed_at"),
-                    "last_error": job.get("last_error"),
-                } if job else None),
+                "job": self._order_card_job(latest.get(order_id), job_versions),
+                "last_sent": self._order_card_job(last_sent.get(order_id), job_versions),
+                "latest_revision": revisions[0] if revisions else None,
+                "latest_production": next((row for row in revisions if row.get("production_url")), None),
                 "physical_activity": order_id in physical,
             }
         return {
@@ -1606,6 +1660,19 @@ def install(app_module):
             raise PrintError("BAD_REQUEST", "訂單編號格式錯誤或超過 200 個", 400)
         return app_module.no_cache_json({
             "status": "success", **service.order_summaries(ids)})
+
+    @app.route("/api/admin/print/recent-revision-order")
+    @guarded
+    def print_recent_revision_order():
+        return app_module.no_cache_json({
+            "status": "success", "order_id": service.recent_revision_order()})
+
+    @app.route("/api/admin/print/order-history/<order_id>")
+    @guarded
+    def print_order_history(order_id):
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,100}", order_id):
+            raise PrintError("BAD_REQUEST", "訂單編號格式錯誤", 400)
+        return app_module.no_cache_json({"status": "success", **service.order_print_history(order_id)})
 
     @app.route("/api/admin/print/model-profiles", methods=["POST"])
     @guarded

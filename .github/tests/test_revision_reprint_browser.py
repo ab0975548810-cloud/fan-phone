@@ -1,6 +1,7 @@
 """The real editor's Finish button saves V2, dispatches once, and returns to orders."""
 import copy
 import io
+import json
 import os
 import sys
 import threading
@@ -26,7 +27,15 @@ def run():
             # intentionally moves both members together and is covered elsewhere).
             for item,role in zip(fx.fx.draft['objects'],('photo','text')):
                 item['role']=role;item.pop('editableStickerId',None);item.pop('editableStickerInstanceId',None)
-            order,source=fx.prepare(product);original=copy.deepcopy(app.commerce.store.order(order));finance=copy.deepcopy(app.commerce.read())
+            order,source=fx.prepare(product)
+            newer=fx.fx.fixture.order_id
+            original=copy.deepcopy(app.commerce.store.order(order))
+            original['created_at_unix']-=86400*30
+            with app.commerce.store.connection() as db:
+                db.execute('UPDATE orders SET value=? WHERE id=?',(json.dumps(original),order))
+                db.commit()
+            finance=copy.deepcopy(app.commerce.read())
+            order_ids={row['id'] for row in app.commerce.store.local_orders()}
             server=make_server('127.0.0.1',0,app.app,threaded=True);threading.Thread(target=server.serve_forever,daemon=True).start();base='http://127.0.0.1:'+str(server.server_port)
             def context():
                 c=browser.new_context(viewport={'width':width,'height':844},has_touch=width==390)
@@ -49,6 +58,34 @@ def run():
                     notice.wait_for()
                     assert 'revision-browser-'+product in notice.inner_text()
                     assert [path for path,_ in fx.fx.fixture.fake.calls]==['/api/Device/receiveTask']
+                page.locator('#view-orders.active').wait_for()
+                card=page.locator('.bf-order-card').first
+                card.get_by_role('link',name='最新生產圖 V2').wait_for()
+                assert order in card.locator('.bf-order-id').inner_text()
+                assert '最近修改' in card.inner_text() and '最近傳送' in card.inner_text()
+                assert 'revision-browser-'+product in card.inner_text()
+                assert '等待銳印確認' in card.inner_text()
+                assert page.locator(f'[data-order-history="{newer}"]').count()==1
+                card.get_by_text('版本與送印紀錄',exact=True).click()
+                history=card.locator('[data-history-body]')
+                history.get_by_text('V1（原始設計）',exact=False).wait_for()
+                assert '第 2 次 · V2' in history.inner_text()
+                assert '第 1 次 · 原訂單' in history.inner_text()
+                image_url=card.get_by_role('link',name='最新生產圖 V2').get_attribute('href')
+                assert card.locator('img').get_attribute('src').endswith('/2/outputPreview')
+                assert card.locator('img').evaluate('async image=>{await image.decode();return image.naturalWidth>0}')
+                page.reload()
+                if width==390:
+                    page.locator('#admin-menu-toggle').click()
+                page.locator('.nav button[data-view="orders"]').click()
+                card.get_by_role('link',name='最新生產圖 V2').wait_for()
+                assert order in card.locator('.bf-order-id').inner_text()
+                page.locator('[data-range="all"]').click()
+                card.get_by_role('link',name='最新生產圖 V2').wait_for()
+                assert page.locator(f'[data-order-history="{order}"]').count()==1
+                page.locator('#bf-order-search').fill(newer)
+                wait(page,f"document.querySelector('.bf-order-card .bf-order-id')?.textContent.includes('{newer}')")
+                assert page.locator('.bf-order-card').count()==1
                 rows=app.order_designs.rows(order)
                 assert len(rows)==2 and rows[0]==original_version
                 proof=rows[-1]['document']['revisionPrint']
@@ -57,6 +94,8 @@ def run():
                 production=app.app.test_client().get(file_path)
                 assert production.status_code==200,production.json
                 assert fixtures.sha(production.data)==proof['outputSha']
+                latest=page.request.get(base+image_url)
+                assert latest.ok and latest.body()==production.data
                 with Image.open(io.BytesIO(production.data)) as image:
                     assert image.size==tuple(proof['size']) and abs(image.info['dpi'][0]-720)<.1
                 page.goto(editor);wait(page,"document.querySelector('#order-design-status')?.textContent.includes('正在編輯 V2')",60000)
@@ -66,6 +105,8 @@ def run():
                 page.locator('#revision-close').click()
                 assert app.print_center.store.job(source['id'])==source
                 assert app.commerce.store.order(order)==original and app.commerce.read()==finance
+                assert {row['id'] for row in app.commerce.store.local_orders()}==order_ids
+                assert [path for path,_ in fx.fx.fixture.fake.calls]==['/api/Device/receiveTask']
                 assert not errors,errors
                 c.close();print('LAYERED_V2_FINISH_REPRINT_OK',browser.browser_type.name,product,width,flush=True)
             finally:server.shutdown();server.server_close();fx.doCleanups()

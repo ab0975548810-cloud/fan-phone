@@ -54,13 +54,50 @@ class Revisions:
     def __init__(self, app):
         self.app = app
 
+    @staticmethod
+    def _ensure_local(db):
+        db.execute('CREATE TABLE IF NOT EXISTS order_design_versions (order_id TEXT, version INTEGER, document TEXT NOT NULL, actor TEXT NOT NULL, request_id TEXT NOT NULL, content_hash TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(order_id,version), UNIQUE(order_id,request_id))')
+        db.commit()
+
     def rows(self, order_id):
         if self.app.USE_SUPABASE:
             return self.app.SUPABASE.table('order_design_versions').select('*').eq('order_id', order_id).order('version').execute().data
         with self.app.commerce.store.connection() as db:
-            db.execute('CREATE TABLE IF NOT EXISTS order_design_versions (order_id TEXT, version INTEGER, document TEXT NOT NULL, actor TEXT NOT NULL, request_id TEXT NOT NULL, content_hash TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(order_id,version), UNIQUE(order_id,request_id))')
-            db.commit()
+            self._ensure_local(db)
             return [dict(zip(('order_id','version','document','actor','request_id','content_hash','created_at'), (r[0],r[1],json.loads(r[2]),*r[3:]))) for r in db.execute('SELECT * FROM order_design_versions WHERE order_id=? ORDER BY version', (order_id,))]
+
+    def version_metadata(self, order_ids):
+        """Read list and history fields without loading full editor documents."""
+        if not order_ids:
+            return []
+        if self.app.USE_SUPABASE:
+            fields = ('order_id,version,created_at,content_hash,mode:document->>mode,'
+                      'pixel_sha:document->>outputSha,layered_mode:document->revisionPrint->>mode,'
+                      'layered_sha:document->revisionPrint->>outputSha')
+            records = []
+            step = 500
+            while True:
+                start = len(records)
+                page = (self.app.SUPABASE.table('order_design_versions').select(fields)
+                        .in_('order_id', order_ids).order('order_id').order('version', desc=True)
+                        .range(start, start + step - 1).execute().data or [])
+                records.extend(page)
+                if len(page) < step:
+                    return records
+        with self.app.commerce.store.connection() as db:
+            self._ensure_local(db)
+            marks = ','.join('?' for _ in order_ids)
+            rows = db.execute(f"""
+                SELECT order_id,version,created_at,content_hash,
+                    json_extract(document,'$.mode') AS mode,
+                    json_extract(document,'$.outputSha') AS pixel_sha,
+                    json_extract(document,'$.revisionPrint.mode') AS layered_mode,
+                    json_extract(document,'$.revisionPrint.outputSha') AS layered_sha
+                FROM order_design_versions WHERE order_id IN ({marks})
+                ORDER BY order_id,version DESC
+            """, order_ids)
+            columns = [field[0] for field in rows.description]
+            return [dict(zip(columns, row)) for row in rows]
 
     def append(self, order_id, expected, document, actor, request_id):
         hashed = digest(document)

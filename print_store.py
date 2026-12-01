@@ -294,9 +294,16 @@ class PrintStore:
         if not ids:
             return []
         if self.app.USE_SUPABASE:
-            return (self.app.SUPABASE.table("print_jobs").select("*")
-                    .in_("order_id", ids).order("attempt_no", desc=True)
-                    .execute().data or [])
+            records = []
+            step = 500
+            while True:
+                start = len(records)
+                page = (self.app.SUPABASE.table("print_jobs").select("*")
+                        .in_("order_id", ids).order("attempt_no", desc=True).order("order_id")
+                        .range(start, start + step - 1).execute().data or [])
+                records.extend(page)
+                if len(page) < step:
+                    return records
         marks = ",".join("?" for _ in ids)
         with self.connection() as db:
             rows = db.execute(
@@ -305,6 +312,56 @@ class PrintStore:
                 ids,
             ).fetchall()
             return [self._decode(row) for row in rows]
+
+    def revision_authorizations(self, job_ids):
+        """Read audit links for independent jobs without contacting the vendor."""
+        result = {}
+        for start in range(0, len(job_ids), 200):
+            batch = job_ids[start:start + 200]
+            if self.app.USE_SUPABASE:
+                rows = (self.app.SUPABASE.table("print_events").select("job_id,payload_json")
+                        .in_("job_id", batch).eq("event_type", "MANUAL_REPRINT_AUTHORIZED")
+                        .not_.is_("payload_json->>versionHash", "null").execute().data or [])
+            else:
+                marks = ",".join("?" for _ in batch)
+                with self.connection() as db:
+                    rows = [self._decode(row) for row in db.execute(
+                        f"SELECT job_id,payload_json FROM print_events WHERE job_id IN ({marks}) "
+                        "AND event_type='MANUAL_REPRINT_AUTHORIZED' "
+                        "AND json_extract(payload_json,'$.versionHash') IS NOT NULL", batch)]
+            for row in rows:
+                result[row["job_id"]] = row["payload_json"]
+        return result
+
+    def recent_revision_sends(self, offset, limit):
+        """Sort by recorded send time or, for a recovered receipt, by check time."""
+        if self.app.USE_SUPABASE:
+            candidates = []
+            for time_field in ("sent_at", "last_reconciled_at"):
+                query = (self.app.SUPABASE.table("print_jobs")
+                         .select("id,order_id,sent_at,last_reconciled_at,print_events!inner(id)")
+                         .eq("manual_independent", True)
+                         .eq("print_events.event_type", "MANUAL_REPRINT_AUTHORIZED")
+                         .not_.is_("print_events.payload_json->>versionHash", "null")
+                         .not_.is_("vendor_taskid", "null").not_.is_(time_field, "null"))
+                if time_field == "last_reconciled_at":
+                    query = query.is_("sent_at", "null")
+                candidates.extend(query.order(time_field, desc=True).order("id", desc=True)
+                                  .limit(offset + limit).execute().data or [])
+            candidates.sort(key=lambda job: (job["sent_at"] or job["last_reconciled_at"], job["id"]), reverse=True)
+            return candidates[offset:offset + limit]
+        with self.connection() as db:
+            return [dict(row) for row in db.execute("""
+                SELECT j.id,j.order_id FROM print_jobs j
+                WHERE j.manual_independent=1 AND j.vendor_taskid IS NOT NULL
+                  AND coalesce(j.sent_at,j.last_reconciled_at) IS NOT NULL
+                  AND EXISTS (
+                      SELECT 1 FROM print_events e WHERE e.job_id=j.id
+                      AND e.event_type='MANUAL_REPRINT_AUTHORIZED'
+                      AND json_extract(e.payload_json,'$.versionHash') IS NOT NULL
+                  )
+                ORDER BY coalesce(j.sent_at,j.last_reconciled_at) DESC,j.id DESC LIMIT ? OFFSET ?
+            """, (limit, offset))]
 
     @staticmethod
     def _physical_evidence(job):

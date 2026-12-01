@@ -6,13 +6,13 @@
 
   const STATUSES=['待處理','製作中','待列印','列印中','已完成','作廢'];
   const PRINT_REQUIRED=new Set(['待列印','列印中','已完成']);
-  let rows=[];
+  let rows=[],pinnedOrder=null,returnedOrderId='';
   let loading=false,hasMore=false,nextOffset=0,before=0,requestVersion=0,exactOrderId='',activeRequest=null;
   let dateMode='today';
   let exactDate='';
   let query='';
   let statusFilter='全部';
-  let printSummaries=new Map(),printStatusLoaded=false,printVendorReady=false,printVendorConnected=false;
+  let printSummaries=new Map(),printVendorReady=false,printVendorConnected=false;
   const printActionsBusy=new Set();
   const printMessages=new Map();
 
@@ -31,6 +31,11 @@
     return `${get('year')}-${get('month')}-${get('day')}`;
   };
   const period=h=>h<12?'上午':(h<18?'下午':'晚上');
+  const printTimeFormat=new Intl.DateTimeFormat('zh-TW',{timeZone:'Asia/Taipei',dateStyle:'short',timeStyle:'medium',hourCycle:'h23'});
+  function printTime(value){
+    const stamp=new Date(value||'');
+    return Number.isNaN(stamp.getTime())?'':printTimeFormat.format(stamp);
+  }
   const statusClass=s=>({待處理:'pending',製作中:'making',待列印:'ready',列印中:'printing',已完成:'done',作廢:'void'}[s]||'pending');
 
   function installCss(){
@@ -47,6 +52,11 @@
       .bf-order-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}.bf-order-actions a,.bf-order-actions button{border:1px solid #edc4d0;background:#fff;color:#d95580;border-radius:999px;padding:6px 9px;font-size:11px;font-weight:850;text-decoration:none;cursor:pointer}.bf-order-actions button:disabled,.bf-order-status-row select:disabled{opacity:.5;cursor:not-allowed}.bf-order-actions .danger{color:#d94d61;border-color:#efc0c9}.bf-order-actions .voidbtn{color:#8a6c35;border-color:#ead8b7}.bf-order-empty{padding:50px 20px;text-align:center;color:#aaa;background:#fff;border:1px solid var(--line);border-radius:18px}
       .bf-order-printstate{font-size:10px;color:#796b72;margin-top:6px;line-height:1.5}
       .bf-order-printstate.warn{color:#bd4b60;font-weight:850}
+      .bf-order-revisions{font-size:12px;line-height:1.55;margin-top:8px;color:#51484c;overflow-wrap:anywhere}
+      .bf-order-revisions a{color:#a5365e}.bf-order-history{margin-top:8px;font-size:12px;overflow-wrap:anywhere}
+      .bf-order-history summary{cursor:pointer;color:#a5365e;min-height:32px;align-content:center}
+      .bf-order-history h4{font-size:12px;margin:8px 0 4px}
+      .bf-order-history ul{margin:0 0 8px;padding-inline-start:17px}.bf-order-history li{margin-bottom:4px}
       .bf-print-message{flex-basis:100%;font-size:12px;line-height:1.5;overflow-wrap:anywhere}.bf-order-actions .print-primary{min-height:44px;background:#fff1f6;border-color:#eaa4bd;color:#ad3f67}
       .bf-order-actions .print-blocked{font-size:11px;color:#bf4d62;font-weight:850}
       .bf-order-page{position:relative;z-index:1;display:flex;justify-content:center;align-items:center;gap:10px;padding:12px;color:#82757a;font-size:12px}.bf-order-page button{min-height:44px;border:1px solid #edc4d0;background:#fff;color:#d95580;border-radius:999px;padding:8px 18px;font-weight:850}
@@ -93,6 +103,10 @@
       if(btn.dataset.orderAction.startsWith('print-'))return runPrintAction(btn.dataset.orderId,btn.dataset.orderAction);
       window.bfOrderAction(btn.dataset.orderId,btn.dataset.orderAction);
     });
+    document.getElementById('bf-order-manager').addEventListener('toggle',ev=>{
+      const details=ev.target;
+      if(details.matches('[data-order-history]')&&details.open)loadOrderHistory(details);
+    },true);
     return document.getElementById('bf-order-manager');
   }
 
@@ -123,15 +137,17 @@
 
   function render(){
     ensureUi();const list=document.getElementById('bf-order-list');if(!list)return;
-    const data=rows;renderSummary(data);
+    const ordinary=pinnedOrder?rows.filter(row=>row.order_id!==pinnedOrder.order_id):rows;
+    const data=pinnedOrder?[pinnedOrder,...ordinary]:ordinary;renderSummary(data);
     const pager=document.getElementById('bf-order-page');if(pager){
       const label=pager.querySelector('[data-order-page-label]'),more=pager.querySelector('[data-order-more]');
       if(label)label.textContent=`目前顯示 ${data.length} 筆${hasMore?'・還有更多':''}`;
       if(more)more.hidden=!hasMore;
     }
     if(!data.length){list.innerHTML='<div class="bf-order-empty">這個條件目前沒有訂單</div>';return}
-    const days=new Map();data.forEach(r=>{const f=fmtParts(r.time);if(!days.has(f.key))days.set(f.key,{label:f.label,rows:[]});days.get(f.key).rows.push({...r,_fmt:f})});
-    list.innerHTML=[...days.entries()].sort((a,b)=>b[0].localeCompare(a[0])).map(([key,g])=>{
+    const pin=pinnedOrder?`<section class="bf-order-day"><div class="bf-order-day-head">最近送印的修改訂單</div><div class="bf-order-grid">${cardHtml(pinnedOrder)}</div></section>`:'';
+    const days=new Map();ordinary.forEach(r=>{const f=fmtParts(r.time);if(!days.has(f.key))days.set(f.key,{label:f.label,rows:[]});days.get(f.key).rows.push({...r,_fmt:f})});
+    list.innerHTML=pin+[...days.entries()].sort((a,b)=>b[0].localeCompare(a[0])).map(([key,g])=>{
       const groups={上午:[],下午:[],晚上:[]};g.rows.sort((a,b)=>Number(b.time||0)-Number(a.time||0)).forEach(r=>groups[period(r._fmt.hour)].push(r));
       const sections=Object.entries(groups).filter(([,arr])=>arr.length).map(([p,arr])=>`<div class="bf-order-period">${p}・${arr.length} 筆</div><div class="bf-order-grid">${arr.map(cardHtml).join('')}</div>`).join('');
       return `<section class="bf-order-day"><div class="bf-order-day-head"><span>${e(g.label)}</span><small>${g.rows.length} 筆</small></div>${sections}</section>`;
@@ -146,30 +162,72 @@
     }).join('');
   }
 
+  function versionLabel(job){
+    if(job.version)return `V${Number(job.version)}`;
+    return job.manual_independent?'獨立重印':'原訂單';
+  }
+
+  function printRecordTime(job){
+    if(job.sent_at)return `傳送 ${printTime(job.sent_at)}`;
+    if(job.vendor_taskid&&job.last_reconciled_at)return `查核確認 ${printTime(job.last_reconciled_at)}`;
+    return `建立 ${printTime(job.created_at)}`;
+  }
+
+  async function loadOrderHistory(details){
+    if(details.dataset.loaded)return;
+    const body=details.querySelector('[data-history-body]');
+    details.dataset.loaded='loading';
+    body.textContent='讀取紀錄中…';
+    try{
+      const orderId=encodeURIComponent(details.dataset.orderHistory);
+      const {versions,attempts}=await printApi('/api/admin/print/order-history/'+orderId);
+      const versionRows=versions.map(row=>`<li>V${Number(row.version)}${row.version===1?'（原始設計）':''} · ${e(printTime(row.saved_at))}
+        ${row.production_url?` · <a href="${e(row.production_url)}" target="_blank" rel="noopener">生產圖</a>`:row.version>1?' · 尚無生產圖':''}</li>`);
+      const attemptRows=attempts.map(job=>`<li>第 ${Number(job.attempt_no)} 次 · ${e(versionLabel(job))} · ${e(job.state_label)}
+        ${job.vendor_taskid?` · 瑞印 ${e(job.vendor_taskid)}`:''}
+        <br>${e(printRecordTime(job))}</li>`);
+      body.innerHTML=`<h4>設計版本</h4>${versionRows.length?`<ul>${versionRows.join('')}</ul>`:'<p>無設計版本紀錄</p>'}
+        <h4>送印紀錄</h4>${attemptRows.length?`<ul>${attemptRows.join('')}</ul>`:'<p>尚未建立列印任務</p>'}`;
+      details.dataset.loaded='ready';
+    }catch(err){
+      delete details.dataset.loaded;
+      body.textContent='暫時無法讀取紀錄，請收合後再開啟。';
+    }
+  }
+
   function cardHtml(o){
     const total=Number(o.total||((o.price||0)*(o.quantity||1)))||0;
     const current=o.status||'待處理',isVoid=current==='作廢';
-    const summary=printStatusLoaded?printSummaries.get(o.order_id):null;
+    const summary=printSummaries.get(o.order_id);
     const job=summary?.job||null,printState=job?.state||'';
+    const revision=summary?.latest_revision,production=summary?.latest_production,lastSent=summary?.last_sent;
     const physical=Boolean(summary?.physical_activity||job?.started_at||job?.completed_at||job?.ambiguous_operation==='prior_attempt_activity');
     const printBusy=printActionsBusy.has(o.order_id);
     const disabled=printBusy?' disabled':'';
     const printAction=`<button class="print-primary" data-order-action="print-resend" data-order-id="${e(o.order_id)}"${disabled}>${printBusy?'正在傳送…':'↻ 重新送任務'}</button>`;
     const printMessage=printMessages.get(o.order_id)||'';
-    const printLabel=!printStatusLoaded?'列印狀態暫時無法確認，請前往列印中心查核':!summary?'列印資料缺失，請前往列印中心查核':job?`列印嘗試 #${Number(job.attempt_no||1)}｜${e(job.state_label||printState)}${job.vendor_taskid?'｜銳印已回傳 Task ID':''}`:'尚未建立列印任務';
-    const preview=o.mockup_url?`<a href="${e(o.mockup_url)}" target="_blank" rel="noopener"><img class="bf-order-thumb" loading="lazy" decoding="async" src="${e(o.mockup_url)}" onerror="this.style.opacity=.15"></a>`:'<div class="bf-order-thumb empty">無預覽</div>';
+    const printLabel=!summary?'列印狀態暫時無法確認，請前往列印中心查核':job?`最新送印狀態 · ${e(versionLabel(job))} · ${e(job.state_label||printState)} · 第 ${Number(job.attempt_no||1)} 次${job.vendor_taskid?` · 瑞印 ${e(job.vendor_taskid)}`:''}`:'尚未建立列印任務';
+    const previewUrl=production?.preview_url||o.mockup_url;
+    const preview=`<a href="${e(production?.production_url||previewUrl)}" target="_blank" rel="noopener"><img class="bf-order-thumb" loading="lazy" decoding="async" src="${e(previewUrl)}" alt="${production?`V${Number(production.version)} 生產圖`:'原訂單預覽'}" onerror="this.style.opacity=.15"></a>`;
     return `<article class="bf-order-card${isVoid?' void':''}">
-      <div>${preview}</div>
+      <div>${previewUrl?preview:'<div class="bf-order-thumb empty">無預覽</div>'}</div>
       <div>
         <div class="bf-order-id">${e(o.order_id)} <span class="bf-order-status ${statusClass(current)}">${e(current)}</span></div>
-        <div class="bf-order-time">${e(o._fmt?.time||fmtParts(o.time).time)}</div>
+        <div class="bf-order-time">${o._fmt?e(o._fmt.time):`成立 ${e(printTime(Number(o.time)*1000))}`}</div>
         <div class="bf-order-meta"><b>${e(o.model||'')}</b>・${e(o.style||'')}<br>${e(o.customer_name||'')}｜${e(o.payment_method||'')}｜${Number(o.quantity||1)} 件<br><span class="bf-order-price">NT$ ${total.toLocaleString()}</span></div>
         <div class="bf-order-ready"><span class="bf-ready-badge ${o.has_mockup?'ok':'bad'}">${o.has_mockup?'✓ 預覽圖':'✕ 缺預覽圖'}</span><span class="bf-ready-badge ${o.has_print?'ok':'bad'}">${o.has_print?'✓ 高清生產圖':'✕ 缺生產圖'}</span></div>
-        <div class="bf-order-printstate${(!printStatusLoaded||physical)?' warn':''}">${printLabel}</div>
+        <div class="bf-order-printstate${(!summary||physical)?' warn':''}">${printLabel}</div>
+        ${revision||lastSent?`<div class="bf-order-revisions">
+          ${revision?`<div>最近修改 · V${Number(revision.version)} · ${e(printTime(revision.saved_at))}${revision.production_url?'':' · 尚無生產圖'}</div>`:''}
+          ${production?`<div><a href="${e(production.production_url)}" target="_blank" rel="noopener">最新生產圖 V${Number(production.version)}</a></div>`:''}
+          ${lastSent?`<div>最近${e(printRecordTime(lastSent))} · ${e(versionLabel(lastSent))}
+            ${lastSent.id!==job?.id?` · ${e(lastSent.state_label)}`:''}<br>瑞印任務編號 <strong>${e(lastSent.vendor_taskid)}</strong></div>`:''}
+        </div>`:''}
+        ${summary?`<details class="bf-order-history" data-order-history="${e(o.order_id)}"><summary>版本與送印紀錄</summary><div data-history-body aria-live="polite"></div></details>`:''}
         ${isVoid?'':`<div class="bf-order-status-row"><span style="font-size:10px;color:#887a80">生產狀態</span><select data-order-status="${e(o.order_id)}" data-current-status="${e(current)}">${statusOptions(o)}</select></div>`}
         <div class="bf-order-actions">
           <a href="/admin/order-design/${encodeURIComponent(o.order_id)}" target="_self">重新編輯設計</a>
-          ${o.print_url?`<a href="${e(o.print_url)}" target="_blank" rel="noopener"><i class="fa-solid fa-file-arrow-down"></i> 生產圖</a>`:''}
+          ${o.print_url?`<a href="${e(o.print_url)}" target="_blank" rel="noopener"><i class="fa-solid fa-file-arrow-down"></i> ${production?'原始生產圖':'生產圖'}</a>`:''}
           ${!isVoid&&o.has_print?`<button data-order-action="print" data-order-id="${e(o.order_id)}">前往列印中心</button>`:''}
           ${printAction}
           <div class="bf-print-message" role="status" aria-live="polite">${e(printMessage)}</div>
@@ -327,20 +385,44 @@
     try{await requestAction(orderId,action);await refreshOrders(true)}catch(err){alert(err.message||'訂單操作失敗')}
   };
 
+  async function loadRecentRevisionOrder(){
+    try{
+      const orderId=returnedOrderId||(await printApi('/api/admin/print/recent-revision-order')).order_id;
+      if(!orderId)return null;
+      const response=await printApi('/api/admin/get_orders?'+new URLSearchParams({order_id:orderId,limit:'1'}));
+      return response.data?.[0]||null;
+    }catch(err){
+      console.warn('[ORDERS] recent revision unavailable',err);
+      return null;
+    }
+  }
+
   async function runOrdersFetch(append,version){
     loading=true;ensureUi();const list=document.getElementById('bf-order-list');
-    if(!append){rows=[];nextOffset=0;before=Math.floor(Date.now()/1000);hasMore=false;if(list)list.innerHTML='<div class="bf-order-empty">重新整理中…</div>'}
+    const showRecent=!exactOrderId&&!query&&statusFilter==='全部'&&['today','all'].includes(dateMode);
+    if(!append){
+      rows=[];pinnedOrder=null;nextOffset=0;before=Math.floor(Date.now()/1000);hasMore=false;
+      if(list)list.innerHTML='<div class="bf-order-empty">重新整理中…</div>';
+    }
+    const recent=!append&&showRecent?loadRecentRevisionOrder():null;
     try{
       const r=await fetch('/api/admin/get_orders?'+filters(),{cache:'no-store'});let j={};try{j=await r.json()}catch(e){}
       if(!r.ok||j.status!=='success')throw new Error(j.msg||('HTTP '+r.status));if(version!==requestVersion)return;
       const incoming=Array.isArray(j.data)?j.data:[];
       rows=append?rows.concat(incoming):incoming;before=Number(j.before)||before;nextOffset=Number(j.next_offset)||rows.length;hasMore=!!j.has_more;
       if(!append)printSummaries=new Map();
-      printStatusLoaded=false;
+      if(recent){
+        const order=await recent;
+        if(version!==requestVersion)return;
+        pinnedOrder=order;
+        returnedOrderId='';
+      }
       render();
       try{
-        const ids=[...new Set(incoming.map(o=>String(o.order_id||'')).filter(Boolean))];
-        if(ids.length){
+        const ids=[...new Set([...incoming.map(o=>String(o.order_id||'')),pinnedOrder?.order_id].filter(Boolean))];
+        const pending=ids.filter(id=>!printSummaries.has(id));
+        for(let start=0;start<pending.length;start+=200){
+          const ids=pending.slice(start,start+200);
           const endpoint='/api/admin/print/order-summaries?'+new URLSearchParams({order_ids:ids.join(',')});
           const response=await printApi(endpoint);
           if(version!==requestVersion)return;
@@ -351,10 +433,9 @@
             printSummaries.set(id,response.jobs[id]);
           }
         }
-        printStatusLoaded=rows.every(o=>printSummaries.has(o.order_id));
       }catch(err){
         if(version!==requestVersion)return;
-        printStatusLoaded=false;console.warn('[ORDERS] print summary unavailable',err);
+        console.warn('[ORDERS] print summary unavailable',err);
       }
       render();
     }catch(err){if(version===requestVersion&&list)list.innerHTML=`<div class="bf-order-empty" style="color:#d94d61">${e(err.message||'讀取失敗')}</div>`}
@@ -404,8 +485,13 @@
       notice.setAttribute('role','status');
       notice.textContent=`V${sent.version} 傳送成功 · 瑞印任務編號 ${sent.task}`;
       manager.prepend(notice);
-      window.BenfuwanOrdersV3.openOrder(sent.orderId);
-    }else refreshOrders(true);
+      returnedOrderId=sent.orderId;
+      if(!document.getElementById('view-orders')?.classList.contains('active')){
+        document.querySelector('.nav button[data-view="orders"]')?.click();
+      }
+      window.scrollTo(0,0);
+    }
+    refreshOrders();
     console.info('[ADMIN] order center v3 enabled: production workflow + print readiness');
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();

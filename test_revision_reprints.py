@@ -130,6 +130,10 @@ class RevisionReprintTests(unittest.TestCase):
         with mock.patch.dict(os.environ,{'ORDER_PIXEL_REPRINT_ENABLED':'true'}):
             first=self.client.post(route,headers=HEAD,json=payload)
             self.assertEqual(first.json['code'],'RECONCILE_REQUIRED',first.json)
+            summary=self.client.get('/api/admin/print/order-summaries',query_string={'order_ids':order}).json['jobs'][order]
+            self.assertEqual((summary['job']['version'],summary['job']['state']),(2,'UNKNOWN'))
+            self.assertIsNone(summary['last_sent'])
+            self.assertIsNone(self.client.get('/api/admin/print/recent-revision-order').json['order_id'])
             attempt=fake.calls[0][1]['order_id']
             fake.responses[lookup]={'code':0,'data':{'list':[]}}
             missing=self.client.post(route,headers=HEAD,json=payload)
@@ -139,6 +143,46 @@ class RevisionReprintTests(unittest.TestCase):
             self.assertEqual(recovered.json['vendorTaskId'],'fixture-found',recovered.json)
             self.assertEqual(self.client.post(route,headers=HEAD,json=payload).json,recovered.json)
         self.assertEqual([path for path,_ in fake.calls],[receive,lookup,lookup])
+        summary=self.client.get('/api/admin/print/order-summaries',query_string={'order_ids':order}).json['jobs'][order]
+        self.assertEqual(summary['last_sent']['vendor_taskid'],'fixture-found')
+        self.assertIsNone(summary['last_sent']['sent_at'])
+        self.assertTrue(summary['last_sent']['last_reconciled_at'])
+        self.assertEqual(self.client.get('/api/admin/print/recent-revision-order').json['order_id'],order)
+        self.assertEqual([path for path,_ in fake.calls],[receive,lookup,lookup])
+
+    def test_history_matches_exact_version_when_v2_and_v3_have_identical_bytes(self):
+        order,source=self.prepare()
+        saved=self.revised(order)
+        v2=app.order_designs.rows(order)[-1]
+        v3=app.order_designs.append(order,2,v2['document'],'test','identical-content-fixture')
+        self.assertEqual(v3,{'ok':True,'version':3})
+        fake=self.fx.fixture.fake
+        receive='/api/Device/receiveTask'
+        fake.responses[receive]={'code':0,'data':{'taskid':'only-v3-task','status':0}}
+        with mock.patch.dict(os.environ,{'ORDER_PIXEL_REPRINT_ENABLED':'true'}):
+            result=self.client.post(f'/api/admin/order-design/{order}/revision/finish',
+                                    headers=HEAD,json={'version':3,'hash':saved['hash']})
+        self.assertEqual(result.status_code,200,result.json)
+        app.order_designs.append(order,3,{**v2['document'],'revisionPrint':{'mode':'layered-v1','profile':None}},
+                                 'test','draft-without-production-fixture')
+        summary=self.client.get('/api/admin/print/order-summaries',query_string={'order_ids':order}).json['jobs'][order]
+        self.assertEqual(summary['latest_revision']['version'],4)
+        self.assertNotIn('production_url',summary['latest_revision'])
+        self.assertEqual(summary['latest_production']['version'],3)
+        self.assertEqual((summary['job']['version'],summary['last_sent']['vendor_taskid']),(3,'only-v3-task'))
+        route=f'/api/admin/print/order-history/{order}'
+        anonymous=app.app.test_client()
+        self.assertEqual(anonymous.get(route).status_code,401)
+        self.assertEqual(anonymous.get('/api/admin/print/recent-revision-order').status_code,401)
+        self.assertEqual(anonymous.get(summary['latest_production']['production_url']).status_code,401)
+        history=self.client.get(route)
+        self.assertIn('no-store',history.headers['Cache-Control'])
+        self.assertEqual([v['version'] for v in history.json['versions']],[4,3,2,1])
+        self.assertEqual([(j['version'],j['vendor_taskid']) for j in history.json['attempts']],
+                         [(3,'only-v3-task'),(None,source['vendor_taskid'])])
+        self.assertNotIn('document',history.json['versions'][1])
+        self.assertNotIn('artwork_path',history.json['attempts'][0])
+        self.assertEqual([path for path,_ in fake.calls],[receive])
 
     def test_multilayer_archived_revision_reseals_only_validated_frozen_policy(self):
         import test_multilayer_templates as templates
