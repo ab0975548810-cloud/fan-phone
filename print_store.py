@@ -1073,6 +1073,18 @@ class PrintStore:
         with self.connection() as db:
             return self._decode(db.execute("SELECT * FROM print_requests WHERE request_key=?", (key,)).fetchone())
 
+    def latest_send_request(self, job_id):
+        if self.app.USE_SUPABASE:
+            rows = (self.app.SUPABASE.table("print_requests").select("request_key,status,response_json")
+                    .eq("job_id", job_id).eq("operation", "send").order("created_at", desc=True)
+                    .limit(1).execute().data or [])
+            return rows[0] if rows else None
+        with self.connection() as db:
+            return self._decode(db.execute(
+                "SELECT request_key,status,response_json FROM print_requests "
+                "WHERE job_id=? AND operation='send' ORDER BY created_at DESC LIMIT 1",
+                (job_id,)).fetchone())
+
     def claim_request(self, key, operation, job_id, request_hash):
         prior = self.request(key)
         if prior:

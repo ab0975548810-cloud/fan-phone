@@ -116,8 +116,10 @@ def run():
             print('PIXEL_EDITOR_SAVE_SECONDS',browser.browser_type.name,round(time.monotonic()-started,2),flush=True)
             page.locator('#pixel-review').click()
             wait(page,"document.querySelector('#pixel-compare')?.textContent.includes('禁止送印')")
-            assert page.locator('#pixel-confirm').is_disabled()
-            assert page.locator('#pixel-send').is_disabled()
+            assert not page.locator('#pixel-compare input').count()
+            page.locator('#pixel-close').click()
+            page.locator('#page-editor .done').click()
+            wait(page,"document.querySelector('#pixel-status')?.textContent.includes('禁止送印')")
             versions=app.order_designs.rows(t.order)
             v1,v2,v3=[row['document'] for row in versions]
             assert v1['baseSha']==fx.sha(raw)

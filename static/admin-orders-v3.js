@@ -393,6 +393,20 @@
     document.querySelector('.nav button[data-view="orders"]')?.click();refreshOrders(true);
   }};
 
-  function boot(){ensureUi();refreshOrders(true);console.info('[ADMIN] order center v3 enabled: production workflow + print readiness')}
+  function boot(){
+    const manager=ensureUi();let sent=null;
+    try{
+      sent=JSON.parse(sessionStorage.getItem('bf-revision-sent')||'null');
+      sessionStorage.removeItem('bf-revision-sent');
+    }catch(_){}
+    if(manager&&sent&&/^[A-Za-z0-9-]{1,100}$/.test(sent.orderId)&&Number.isInteger(sent.version)&&typeof sent.task==='string'&&sent.task){
+      const notice=document.createElement('p');notice.id='bf-order-revision-sent';notice.className='bf-order-kpi';
+      notice.setAttribute('role','status');
+      notice.textContent=`V${sent.version} 傳送成功 · 瑞印任務編號 ${sent.task}`;
+      manager.prepend(notice);
+      window.BenfuwanOrdersV3.openOrder(sent.orderId);
+    }else refreshOrders(true);
+    console.info('[ADMIN] order center v3 enabled: production workflow + print readiness');
+  }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();
 })();

@@ -9,6 +9,7 @@ import os
 import re
 import uuid
 import threading
+from datetime import datetime, timedelta, timezone
 from PIL import Image, ImageChops, ImageCms, PngImagePlugin
 import struct
 from flask import request, send_file
@@ -137,6 +138,42 @@ def artwork_document(document):
     if not isinstance(proof,dict):raise ValueError('修改版生產圖驗證資料無效')
     if proof.get('mode')=='layered-v1':return proof
     raise ValueError('此版本尚無可比較的生產圖；請先儲存修改')
+
+
+def revision_request_key(order_id, revision):
+    return 'pixel-' + digest([order_id, revision['version'], revision['content_hash']])[:64]
+
+
+def submit_revision(service, job, revision_key):
+    """One vendor attempt per durable receipt; ambiguous outcomes only query."""
+    from print_center import PrintError
+
+    state = job['state']
+    if state == 'SENDING':
+        updated = datetime.fromisoformat(job['updated_at'].replace('Z', '+00:00'))
+        if datetime.now(timezone.utc) - updated < timedelta(seconds=60):
+            raise PrintError('REVISION_SEND_IN_PROGRESS', '正在傳送銳印，請稍後按「完成」查詢結果', 409)
+    if state in ('UNKNOWN', 'SENDING') or job.get('ambiguous_operation'):
+        job = service.reconcile(job['id'], 'pixel-reconcile-' + uuid.uuid4().hex)
+        if job['state'] not in ('QUEUED', 'PRINTING', 'COMPLETED') or not job.get('vendor_taskid'):
+            raise PrintError('RECONCILE_REQUIRED', '銳印尚未確認接收；請稍後查核，系統不會重送', 409)
+        return job
+    if state == 'PREPARED':
+        previous = service.store.latest_send_request(job['id'])
+        prior_key = revision_key
+        if previous:
+            if previous['status'] == 'IN_PROGRESS':
+                raise PrintError('REVISION_SEND_IN_PROGRESS', '傳送結果正在確認，請稍後按「完成」查詢', 409)
+            if (previous['status'] != 'FAILED' or (previous.get('response_json') or {}).get('code')
+                    not in ('VENDOR_REJECTED', 'SEND_PREFLIGHT_FAILED', 'CONCURRENT_OPERATION')):
+                raise PrintError('RECONCILE_REQUIRED', '前次派送尚未證實失敗，請至列印中心查核', 409)
+            prior_key = previous['request_key']
+        job = service.send(job['id'], 'pixel-send-' + digest(prior_key)[:64], manual_reprint=True)
+    if job['state'] in ('QUEUED', 'PRINTING', 'COMPLETED') and job.get('vendor_taskid'):
+        return job
+    if job['state'] in ('SENDING', 'PREPARED'):
+        raise PrintError('REVISION_SEND_IN_PROGRESS', '傳送結果正在確認，請稍後按「完成」查詢', 409)
+    raise PrintError('RECONCILE_REQUIRED', '請至列印中心查核此版本的任務狀態', 409)
 
 
 def install(app, store, admin, actor, signer):
@@ -305,6 +342,7 @@ def install(app, store, admin, actor, signer):
         if r['version']<2 or r['content_hash']!=data.get('hash'):raise ValueError('請重新比較並確認此版本')
         if versions[-1]['version']!=r['version']:raise ValueError('已有更新設計版本，請重新比較並確認')
         d=artwork_document(r['document'])
+        if not d.get('outputPath'):raise ValueError(d.get('reason') or '這個版本尚未產生可驗證的生產圖')
         if d.get('mode')=='pixel-v1' and (d.get('proof') or {}).get('alphaExpansion'):
             raise ValueError('修改版超出 V1 透明邊界，禁止送印')
         if not d.get('profile'):raise ValueError('缺少與 V1 雜湊相符的歷史列印定位，禁止送印')
@@ -339,7 +377,7 @@ def install(app, store, admin, actor, signer):
     @admin
     def send(order_id):
         data=request.get_json() or {};r=print_version(order_id,data)
-        key='pixel-'+digest([order_id,r['version'],r['content_hash']])[:64]
+        key=revision_request_key(order_id,r)
         record=app.print_center.store.request(key)
         if not record or record['request_hash']!=r['content_hash']:raise ValueError('此版本尚未人工確認')
         from print_center import PrintError
@@ -347,3 +385,28 @@ def install(app, store, admin, actor, signer):
         except PrintError as exc:return app.no_cache_json({'status':'error','msg':str(exc),'code':exc.code},exc.status)
         if job['state']=='PREPARED':return app.no_cache_json({'status':'error','msg':'此版本未傳送；請到列印中心查核阻擋原因，勿重複建立送印任務','code':'REVISION_SEND_NOT_STARTED'},409)
         return app.no_cache_json({'status':'success','jobId':job['id'],'state':job['state']})
+
+    @app.app.route(revision_root+'/finish',methods=['POST'])
+    @admin
+    def finish_revision(order_id):
+        from pixel_print_store import authorize
+        from print_center import PrintError
+
+        data = request.get_json() or {}
+        if not isinstance(data, dict) or type(data.get('version')) is not int or not isinstance(data.get('hash'), str):
+            raise ValueError('缺少已儲存的設計版本')
+        revision = print_version(order_id, data)
+        key = revision_request_key(order_id, revision)
+        result = authorize(app, order_id, revision, actor(), '由訂單編輯器完成並送交銳印', 0)
+        if not result.get('ok'):
+            return app.no_cache_json({'status':'error','code':'REVISION_PRINT_BLOCKED',
+                'msg':'訂單已有處理中或待查核的列印任務，請先確認列印中心狀態'}, 409)
+        try:
+            job = submit_revision(app.print_center, result['job'], key)
+        except PrintError as exc:
+            message = str(exc)
+            if exc.code == 'RECONCILE_REQUIRED':
+                message += '。請再按「完成」查核原任務'
+            return app.no_cache_json({'status':'error','msg':message,'code':exc.code}, exc.status)
+        return app.no_cache_json({'status':'success','version':revision['version'],'jobId':job['id'],
+            'state':job['state'],'vendorTaskId':str(job['vendor_taskid'])})
