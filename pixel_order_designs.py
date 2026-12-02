@@ -229,7 +229,10 @@ def install(app, store, admin, actor, signer):
         if not versions:
             order=app.commerce.store.order(order_id)
             if not order:raise ValueError('訂單不存在')
-            raw=read(app,order.get('print_path'));im=png(raw,dpi=True)
+            try:
+                raw=read(app,order.get('print_path'));im=png(raw,dpi=True)
+            except (OSError,SyntaxError,ValueError) as exc:
+                raise ValueError('原始 720 DPI 生產圖缺失或無法解碼，無法載入原圖') from exc
             path=persist_asset(app,order_id,raw)
             d={'mode':'pixel-v1','basePath':path,'baseSha':sha(raw),'outputPath':path,'outputSha':sha(raw),'size':list(im.size),'dpi':720,'profile':historical_profile(app,order,raw,im.size),'objects':[],'factor':max(1,math.ceil(max(im.size)/1000))}
             store.append(order_id,0,d,actor(),'pixel-original')

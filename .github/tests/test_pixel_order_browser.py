@@ -41,7 +41,8 @@ def run():
                 evidence=ROOT/'__pycache__'/'pixel-evidence';evidence.mkdir(exist_ok=True)
                 c=context(width);page=c.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
                 page.on('response',lambda r:print('HTTP_ERROR',r.url,r.text()[:500],flush=True) if r.status>=400 and '/pixel/' in r.url else None)
-                page.goto(base+'/admin/order-design/'+fx.order);wait(page,"document.querySelector('#pixel-status')?.textContent.includes('正在編輯 V1')")
+                page.goto(base+'/admin/order-design/'+fx.order)
+                page.locator('#pixel-status').filter(has_text='正在編輯 V1').wait_for()
                 assert '?pixel=1' in page.url
                 assert page.locator('#pixel-tools').count()==0
                 assert page.locator('#phone-mask').evaluate("img=>img.complete&&img.naturalWidth>0&&getComputedStyle(img).pointerEvents==='none'")
