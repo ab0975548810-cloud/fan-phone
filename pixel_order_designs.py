@@ -201,8 +201,8 @@ def install(app, store, admin, actor, signer):
     def rows(order_id):
         if not re.fullmatch(r'[A-Za-z0-9-]{1,100}',order_id):raise ValueError('訂單識別無效')
         return store.rows(order_id)
-    def row(order_id,version):
-        r=next((r for r in rows(order_id) if r['version']==version),None)
+    def row(versions,version):
+        r=next((r for r in versions if r['version']==version),None)
         if not r or r['document'].get('mode')!='pixel-v1':raise ValueError('找不到像素修補版本')
         return r
     def asset_url(order_id,version,name):return f'/api/admin/order-design/{order_id}/pixel/assets/{version}/{name}'
@@ -246,7 +246,7 @@ def install(app, store, admin, actor, signer):
         if not claim.get('pixel') or claim['order']!=order_id or claim['actor']!=actor():
             raise ValueError('編輯工作副本不符')
         current=rows(order_id)
-        selected=row(order_id,claim['version'])
+        selected=row(current,claim['version'])
         if current[-1]['version']!=claim['version'] or selected['content_hash']!=claim['hash']:
             raise ValueError('設計已有更新版本，請重新開啟；原稿未變更')
         original=selected['document']
@@ -263,20 +263,20 @@ def install(app, store, admin, actor, signer):
     @app.app.route(root+'/assets/<int:version>/<name>')
     @admin
     def asset(order_id,version,name):
-        d=row(order_id,version)['document']
+        versions=rows(order_id)
+        d=row(versions,version)['document']
+        if name=='product-guide':
+            from order_cutline import product_guide
+            # Alignment belongs to the immutable base, even when a later
+            # draft has lost send eligibility because its alpha expanded.
+            guide, notice=product_guide(app,order_id,versions[0]['document'])
+            return app.no_cache_json({'status':'success','guide':guide,'notice':notice})
         paths={sha(o['src'].encode()):o['src'] for o in nodes({'objects':d['objects']}) if o.get('type')=='image'}
         paths.update({k:d[k] for k in ('basePath','outputPath')})
         if name=='preview':
             raw=read(app,d['basePath'])
             if sha(raw)!=d['baseSha']:raise ValueError('原生產圖片雜湊不符')
             raw=lightweight_preview(raw)
-        elif name=='product-guide':
-            from order_cutline import product_guide
-            # Alignment belongs to the immutable base, even when a later
-            # draft has lost send eligibility because its alpha expanded.
-            original=rows(order_id)[0]['document']
-            guide, notice=product_guide(app,order_id,original)
-            return app.no_cache_json({'status':'success','guide':guide,'notice':notice})
         else:
             if name not in paths:raise ValueError('素材不存在')
             raw=read(app,paths[name])
@@ -289,7 +289,7 @@ def install(app, store, admin, actor, signer):
         data = request.form if multipart else (request.get_json() or {})
         claim=signer.loads(data.get('work',''),max_age=8*3600)
         if not claim.get('pixel') or claim['order']!=order_id or claim['actor']!=actor():raise ValueError('編輯工作副本不符')
-        current=row(order_id,claim['version'])
+        current=row(rows(order_id),claim['version'])
         if current['content_hash']!=claim['hash']:raise ValueError('編輯工作副本不符')
         base=current['document'];raw=read(app,base['basePath'])
         if sha(raw)!=base['baseSha']:raise ValueError('V1 原圖雜湊不符')
@@ -333,7 +333,7 @@ def install(app, store, admin, actor, signer):
            'profile':None if proof['alphaExpansion'] else original_profile,'proof':proof}
         result=store.append(order_id,claim['version'],d,actor(),claim['id'])
         if not result['ok']:return app.no_cache_json({'status':'error','msg':'其他店員已保存，請重新開啟；目前畫布仍保留'},409)
-        return opened(order_id,row(order_id,result['version']))
+        return opened(order_id,row(rows(order_id),result['version']))
 
     @app.app.route(revision_root+'/review',methods=['POST'])
     @admin
