@@ -343,7 +343,19 @@ def install(app):
         if not rows:
             order=app.commerce.store.order(order_id)
             if not order:return app.no_cache_json({'status':'error','msg':'訂單不存在'},404)
-            design=archive(app,order)
+            try:
+                design=archive(app,order)
+            except ValueError:
+                # Prefer an exact existing PNG if historical recovery evidence
+                # was unavailable. Never replace a verified revision with it.
+                if order.get('print_path'):
+                    from pixel_order_designs import png
+                    try:png(read(app,order['print_path']),dpi=True)
+                    except (OSError,SyntaxError,ValueError):pass
+                    else:
+                        return app.no_cache_json({'status':'error','code':'PIXEL_SOURCE_AVAILABLE',
+                            'msg':'使用原始生產圖開啟編輯器'},422)
+                raise
             store.append(order_id,0,design,actor(),'original')
             rows=store.rows(order_id)
         latest=rows[-1];check_restore(latest['document'])

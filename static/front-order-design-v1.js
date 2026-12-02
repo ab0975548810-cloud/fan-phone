@@ -45,7 +45,11 @@
   window.addEventListener('beforeunload',event=>{if(ready&&dirty){event.preventDefault();event.returnValue='';}});
   async function api(path,body){
     const r=await fetch(root+path,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-Order-Design':'1'},body:JSON.stringify(body||{})});
-    const data=await r.json();if(!r.ok||data.status!=='success')throw Error(data.msg||'設計服務暫時無法使用');return data;
+    const data=await r.json();
+    if(!r.ok||data.status!=='success'){
+      const error=Error(data.msg||'設計服務暫時無法使用');error.code=data.code;throw error;
+    }
+    return data;
   }
   async function save(sendNow=false){
     if(!work||saving||!ready)return;
@@ -130,11 +134,22 @@
       document.getElementById('order-design-status').textContent=`正在編輯 V${work.version}${d.remakeNotice?' · '+d.remakeNotice:''}`;
       const previewSave=document.querySelector('.preview-buttons .primary');if(previewSave)previewSave.textContent='儲存修改（不送印）';
     }catch(error){
+      if(error.code==='PIXEL_SOURCE_AVAILABLE'){
+        location.replace(location.pathname+'?pixel=1');return;
+      }
       console.error('Order design initialization failed',error);
       restoringHistory=false;ready=false;
       document.body.replaceChildren();const msg=document.createElement('p');msg.style.cssText='padding:24px;white-space:pre-wrap';msg.textContent='無法重新編輯此訂單\n'+error.message;
       const back=document.createElement('a');back.href='/admin';back.textContent='返回後台';document.body.append(msg,back);
       const pixel=document.createElement('a');pixel.href=location.pathname+'?pixel=1';pixel.textContent='以原始生產圖進行修改（保留排版）';pixel.style.cssText='display:block;padding:16px';document.body.append(pixel);
+      const remake=document.createElement('button');remake.textContent='建立獨立重製草稿（不恢復舊圖層）';
+      remake.onclick=async()=>{
+        if(!confirm('將以目前商品設定建立空白草稿，原訂單及原圖會保留。確定開始？'))return;
+        remake.disabled=true;
+        try{await api('/remake',{confirm:'new-design-current-profile'});location.reload();}
+        catch(e){msg.textContent=e.message;remake.disabled=false;}
+      };
+      document.body.append(remake);
     }
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();
