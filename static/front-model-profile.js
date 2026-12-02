@@ -11,10 +11,10 @@
   const products = window.BenfuwanProducts;
   const isFilm = model => products.type(model) === 'camera_film';
 
-  function editorGeometry(model, profile) {
+  function editorGeometry(model, profile, sourceFrame) {
     const width = Math.max(1, Math.round(profile.printW * 3));
     if (!isFilm(model)) return { width, height: Math.max(1, Math.round(profile.printH * 3)) };
-    const frame = filmFrames.get(profile.printUrl);
+    const frame = sourceFrame || filmFrames.get(profile.printUrl);
     if (!frame) throw new Error('背膜刀模尚未載入，請稍後再試。');
     // Fabric logical dimensions may be fractional: do not round each axis
     // independently and distort the source frame. Raster backing rounds later.

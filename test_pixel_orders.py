@@ -21,6 +21,17 @@ def encode(im):
 
 def data(raw):return 'data:image/png;base64,'+base64.b64encode(raw).decode()
 
+def archive_guide(order, profile, mask, preview, product='phone_case'):
+    mask_path=f'orders_{order["id"]}_sources_print.png'
+    preview_path=f'orders_{order["id"]}_sources_preview.png'
+    Path(app.SAVE_DIR,mask_path).write_bytes(mask)
+    Path(app.SAVE_DIR,preview_path).write_bytes(preview)
+    return {**order,'design_json':{'modelId':order['model_id'],'styleId':order['style_id'],
+            'production':{'printW':profile['width_mm'],'printH':profile['height_mm'],'maskPath':mask_path},
+            'editorContext':{'previewPath':preview_path,'printX':profile['left_mm'],'printY':profile['top_mm'],
+                             'printAngle':profile['angle'],'productType':product}}}
+
+
 class PixelTests(unittest.TestCase):
     def setUp(self):
         import security_perf
@@ -35,8 +46,27 @@ class PixelTests(unittest.TestCase):
         with app.app.test_request_context('/'):
             job=app.print_center.prepare(self.order,'pixel-fixture-prepare-1234')
         self.source=app.print_center.store.patch_job(job['id'],{'state':'COMPLETED','width_mm':2.54,'height_mm':5.08})
+        mask=Image.new('RGBA',(74,146))
+        paint=ImageDraw.Draw(mask)
+        paint.rectangle((1,1,72,144),fill='white')
+        paint.rectangle((3,3,5,5),fill=(0,0,0,0))
+        self.original=archive_guide(order,self.source,encode(mask),encode(mask))
+        self.set_order(self.original)
+        self.mask_renderer=mock.patch('editable_stickers.render_print_mask',side_effect=self.render_mask_fixture)
+        self.mask_renderer.start();self.addCleanup(self.mask_renderer.stop)
         self.url=f'/api/admin/order-design/{self.order}/pixel'
         self.env=mock.patch.dict(os.environ,{'ORDER_PIXEL_REPRINT_ENABLED':'true'});self.env.start();self.addCleanup(self.env.stop)
+
+    def set_order(self,order):
+        import json
+        with app.commerce.store.connection() as db:
+            db.execute('UPDATE orders SET value=? WHERE id=?',(json.dumps(order),order['id']))
+            db.commit()
+
+    @staticmethod
+    def render_mask_fixture(raw,size):
+        mask=Image.open(io.BytesIO(raw)).convert('RGBA')
+        return encode(mask.crop(mask.getchannel('A').getbbox()).resize(size))
 
     def open(self):
         r=self.client.post(self.url+'/open',headers=HEAD);self.assertEqual(r.status_code,200,r.json);return r.json
@@ -48,6 +78,7 @@ class PixelTests(unittest.TestCase):
         self.assertEqual(r.status_code,200,r.json);return r.json
 
     def test_alpha_expansion_saved_as_unprintable_draft(self):
+        self.set_order({**self.original,'design_json':{}})
         first=self.open()
         overlay=Image.new('RGBA',(72,144))
         ImageDraw.Draw(overlay).rectangle((0,0,8,8),fill='red')
@@ -68,6 +99,27 @@ class PixelTests(unittest.TestCase):
         self.assertEqual(app.commerce.read(),self.finance)
         self.assertEqual(len(app.print_center.store.jobs_for_order(self.order)),1)
 
+    def test_print_mask_allows_blank_space_but_clips_camera_hole(self):
+        first=self.open()
+        overlay=Image.new('RGBA',(72,144))
+        ImageDraw.Draw(overlay).rectangle((1,1,8,8),fill='red')
+        erase=encode(Image.new('RGBA',(72,144)))
+        saved=self.client.post(self.url+'/save',headers=HEAD,json={
+            'work':first['work'],'overlay':data(encode(overlay)),'erase':data(erase),
+            'objects':[{'type':'rect','left':1,'top':1,'width':8,'height':8,'fill':'red'}]}).json
+        self.assertTrue(saved['design']['proof']['printMask'])
+        out=png(self.client.get(saved['design']['outputPath']).data,dpi=True)
+        self.assertEqual(out.getpixel((6,6)),(255,0,0,255))
+        self.assertEqual(out.getpixel((3,3))[3],0)
+        self.assertEqual(out.getpixel((20,20)),(20,90,140,255))
+        finish=f'/api/admin/order-design/{self.order}/revision/finish'
+        self.fx.fake.responses['/api/Device/receiveTask']={'code':0,'data':{'taskid':'new-mask-art','status':0}}
+        with mock.patch.dict(os.environ,{'ORDER_REMAKE_ENABLED':'true'}):
+            result=self.client.post(finish,headers=HEAD,json={key:saved[key] for key in ('version','hash')})
+        self.assertEqual(result.status_code,200,result.json)
+        self.assertEqual(len(self.fx.fake.calls),1)
+        self.assertEqual(app.commerce.read(),self.finance)
+
     def test_private_extract_and_lightweight_preview(self):
         first=self.open()
         result=self.client.post(self.url+'/extract',headers=HEAD,json={
@@ -86,6 +138,8 @@ class PixelTests(unittest.TestCase):
 
     def test_catalog_guide_requires_frozen_geometry_and_valid_mask(self):
         from order_cutline import GEOMETRY
+        self.original={**self.original,'design_json':{}}
+        self.set_order(self.original)
         work=self.open()
         order=app.commerce.store.order(self.order)
         production={**dict(zip(('print_w','print_h','print_x','print_y','print_angle'),
@@ -105,9 +159,16 @@ class PixelTests(unittest.TestCase):
             self.assertEqual(response.status_code,200)
             self.assertEqual(app.app.test_client().get(url).status_code,401)
             self.assertEqual(guide['source'],'catalog')
+            self.assertFalse(guide['printReady'])
             self.assertEqual(guide['crop'],[8/88,10/164,72/88,144/164])
             self.assertEqual(Image.open(io.BytesIO(base64.b64decode(guide['preview'].split(',')[1]))).getpixel((0,0)),
                              (255,0,0,255))
+            archived=archive_guide({**order,'id':'same-sku-history'},self.source,
+                                   images['fixture://print.png'],images['fixture://preview.png'])
+            with mock.patch('order_cutline.catalog_archives',return_value=[archived]):
+                self.assertTrue(self.client.get(url).json['guide']['printReady'])
+                archived['design_json']['editorContext']['printX']+=1
+                self.assertFalse(self.client.get(url).json['guide']['printReady'])
             production['print_x']+=1
             mismatch=self.client.get(url).json
             self.assertIsNone(mismatch['guide'])
@@ -126,6 +187,19 @@ class PixelTests(unittest.TestCase):
         self.assertEqual(result.getpixel((0,0)),(15,25,35,0))
         self.assertEqual(result.size,(72,144));self.assertAlmostEqual(result.info['dpi'][0],720,delta=.1)
         with self.assertRaises(ValueError):compose(self.raw,picture((71,144)),encode(erase))
+
+    def test_mask_applies_antialias_once_to_changed_pixels(self):
+        base=Image.new('RGBA',(6,6),(40,50,60,128))
+        base.putpixel((1,1),(15,25,35,0))
+        overlay=Image.new('RGBA',base.size)
+        overlay.putpixel((1,1),(255,0,0,128))
+        overlay.putpixel((2,2),(255,0,0,128))
+        alpha=Image.new('L',base.size,128)
+        out,_=compose(encode(base),encode(overlay),encode(Image.new('RGBA',base.size)),print_alpha=alpha)
+        result=png(out,dpi=True)
+        self.assertEqual(result.getpixel((1,1)),(255,0,0,64))
+        self.assertEqual(result.getpixel((2,2))[3],128)
+        self.assertEqual(result.getpixel((0,0)),base.getpixel((0,0)))
 
     def test_remake_chain_keeps_commerce_and_is_idempotent(self):
         receive='/api/Device/receiveTask'

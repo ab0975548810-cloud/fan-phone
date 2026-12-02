@@ -386,9 +386,29 @@ def _worker(payload):
                 if path.lstrip('/') in FONTS.values():return route.fulfill(status=200,body=(ROOT/path.lstrip('/')).read_bytes(),content_type='font/ttf')
                 return route.abort()
             context.route('**/*',serve);page=context.new_page();page.goto('https://renderer.invalid/')
-            result=page.evaluate('async p=>BenfuwanEditableSticker.render(p.design,p.mask,p.width,p.height)',payload)
+            if payload.get('maskOnly'):
+                result=page.evaluate('p=>BenfuwanPrintMask.renderProductionMask(p.mask,p.width,p.height)',payload)
+            else:
+                result=page.evaluate('p=>BenfuwanEditableSticker.render(p.design,p.mask,p.width,p.height)',payload)
             print(json.dumps(result),flush=True)
         finally:browser.close()
+
+
+def render_print_mask(raw, size):
+    """Use the storefront 720 DPI mask rasterizer for an immutable pixel base."""
+    width,height=size
+    if width<=0 or height<=0 or width*height>18000000:raise ValueError('印刷蒙版尺寸無效')
+    image_bytes(raw)
+    path='/asset/print-mask.png'
+    payload={'maskOnly':True,'mask':'https://renderer.invalid'+path,
+             'resources':{path:base64.b64encode(raw).decode('ascii')},'width':width,'height':height}
+    if not _RENDER_SLOT.acquire(timeout=5):raise ValueError('生產重繪忙碌，請稍後再試')
+    try:
+        result=subprocess.run([sys.executable,str(Path(__file__)),'--worker'],input=json.dumps(payload),
+                              text=True,encoding='utf-8',capture_output=True,timeout=30,check=True)
+        return base64.b64decode(json.loads(result.stdout).split(',',1)[1],validate=True)
+    finally:
+        _RENDER_SLOT.release()
 
 
 def render(app, order, profile, read):

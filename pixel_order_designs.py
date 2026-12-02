@@ -10,7 +10,7 @@ import re
 import uuid
 import threading
 from datetime import datetime, timedelta, timezone
-from PIL import Image, ImageChops, ImageCms, ImageColor, PngImagePlugin
+from PIL import Image, ImageChops, ImageCms, ImageColor, ImageMath, PngImagePlugin
 import struct
 from flask import request, send_file
 from pixel_extraction import select_component, select_rectangle, select_polygon, preview as lightweight_preview
@@ -45,9 +45,9 @@ def decode(value):
     return base64.b64decode(value.split(',',1)[1],validate=True)
 
 
-def compose(raw, overlay_raw, erase_raw, allow_draft_expansion=False, backdrop=None):
+def compose(raw, overlay_raw, erase_raw, allow_draft_expansion=False, backdrop=None, print_alpha=None):
     if not _PIXEL_SLOT.acquire(timeout=5):raise ValueError('像素驗證忙碌，請稍後重試；原圖未變更')
-    try:return _compose(raw,overlay_raw,erase_raw,allow_draft_expansion,backdrop)
+    try:return _compose(raw,overlay_raw,erase_raw,allow_draft_expansion,backdrop,print_alpha)
     finally:_PIXEL_SLOT.release()
 
 
@@ -82,7 +82,25 @@ def tiled_layer(files, name, size):
     return layer
 
 
-def _compose(raw, overlay_raw, erase_raw, allow_draft_expansion=False, backdrop=None):
+def outside_print_mask(alpha, mask):
+    return ImageChops.multiply(alpha,mask.point(lambda n:0 if n else 255)).getbbox()
+
+
+def mapped_alpha(alpha, mask, bounds, operation):
+    """Apply edge arithmetic in bounded tiles; never resample the V1 raster."""
+    if not bounds:
+        return alpha
+    left,top,right,bottom=bounds
+    for y in range(top,bottom,TILE_EDGE):
+        for x in range(left,right,TILE_EDGE):
+            box=(x,y,min(right,x+TILE_EDGE),min(bottom,y+TILE_EDGE))
+            band=mask.crop(box)
+            if band.getextrema()!=(255,255):
+                alpha.paste(ImageMath.lambda_eval(operation,a=alpha.crop(box),m=band),(x,y))
+    return alpha
+
+
+def _compose(raw, overlay_raw, erase_raw, allow_draft_expansion=False, backdrop=None, print_alpha=None):
     base = png(raw, dpi=True)
     overlay = tiled_layer(overlay_raw, 'overlay', base.size)
     erase = tiled_layer(erase_raw, 'erase', base.size)
@@ -91,26 +109,35 @@ def _compose(raw, overlay_raw, erase_raw, allow_draft_expansion=False, backdrop=
     if overlay.info.get('icc_profile')!=base.info.get('icc_profile'):
         profile=lambda im:ImageCms.ImageCmsProfile(io.BytesIO(im.info['icc_profile'])) if im.info.get('icc_profile') else ImageCms.createProfile('sRGB')
         overlay=ImageCms.profileToProfile(overlay,profile(overlay),profile(base),outputMode='RGBA')
-    alpha=base.getchannel('A');allowed=alpha.point(lambda x:255 if x else 0)
-    # V2 design drafts may show moved pixels outside the original alpha, but
-    # they must lose ALL send eligibility until a verified print mask exists.
-    # This never changes V1 and never trusts today's catalog geometry.
-    escaped=ImageChops.multiply(overlay.getchannel('A'),allowed.point(lambda x:0 if x else 255)).getbbox() is not None
-    if not allow_draft_expansion:
+    alpha=base.getchannel('A')
+    allowed=(print_alpha if print_alpha is not None else alpha).point(lambda x:255 if x else 0)
+    escaped=outside_print_mask(overlay.getchannel('A'),allowed)
+    if print_alpha is not None or not allow_draft_expansion:
         overlay.putalpha(ImageChops.multiply(overlay.getchannel('A'),allowed))
-    erased=ImageChops.multiply(erase.getchannel('A').point(lambda x:255 if x else 0),allowed)
+    erased=ImageChops.multiply(erase.getchannel('A').point(lambda x:255 if x else 0),alpha.point(lambda x:255 if x else 0))
     touched=ImageChops.lighter(overlay.getchannel('A').point(lambda x:255 if x else 0),erased)
+    if backdrop:
+        touched=ImageChops.lighter(touched,allowed)
+    bounds=touched.getbbox()
     # Erase original pixels *before* applying the moved overlay. Otherwise a
     # relocated object crossing its old bounds was erased again on export.
     reduced=base.copy()
-    reduced.putalpha(ImageChops.subtract(alpha,erased))
+    remaining=ImageChops.subtract(alpha,erased)
+    if print_alpha is not None:
+        # V1 is already clipped. Recover its original coverage at changed
+        # antialiased edges, then apply the common product mask once.
+        remaining=mapped_alpha(remaining,print_alpha,bounds,lambda p:
+            p['convert'](p['min']((p['a']*255+p['m']/2)/p['max'](p['m'],1),255),'L'))
+    reduced.putalpha(remaining)
     merged=Image.alpha_composite(reduced,overlay)
     if backdrop:
         color, opacity=backdrop
         paint=Image.new('RGBA',base.size,ImageColor.getrgb(color))
         paint.putalpha(allowed.point(lambda value:round(value*opacity)))
         merged=Image.alpha_composite(paint,merged)
-        touched=ImageChops.lighter(touched,allowed)
+    if print_alpha is not None:
+        merged.putalpha(mapped_alpha(merged.getchannel('A'),print_alpha,bounds,lambda p:
+            p['convert']((p['a']*p['m']+127)/255,'L')))
     output=Image.composite(merged,base,touched)
     outside=touched.point(lambda x:0 if x else 255)
     for band in range(4):
@@ -119,7 +146,25 @@ def _compose(raw, overlay_raw, erase_raw, allow_draft_expansion=False, backdrop=
     if 'gamma' in base.info:meta.add(b'gAMA',struct.pack('>I',round(base.info['gamma']*100000)))
     if 'srgb' in base.info:meta.add(b'sRGB',bytes([base.info['srgb']]))
     out=io.BytesIO();output.save(out,'PNG',dpi=(720,720),icc_profile=base.info.get('icc_profile'),pnginfo=meta)
-    return out.getvalue(),{'bounds':touched.getbbox(),'changedPixels':sum(touched.histogram()[1:]),'unchangedRGBA':True,'alphaExpansion':bool(escaped and allow_draft_expansion)}
+    return out.getvalue(),{'bounds':bounds,'changedPixels':sum(touched.histogram()[1:]),'unchangedRGBA':True,
+                           'alphaExpansion':bool(escaped and print_alpha is None and allow_draft_expansion)}
+
+
+def verified_print_mask(app, order_id, original, raw):
+    from editable_stickers import render_print_mask
+    from order_cutline import resolve_product
+    try:
+        product,_=resolve_product(app,order_id,original,raw)
+        if not product or not product['printReady']:
+            return None
+        rendered=render_print_mask(product['mask'],original['size'])
+        alpha=png(rendered,original['size']).getchannel('A')
+        if not alpha.getbbox() or outside_print_mask(png(raw,original['size'],True).getchannel('A'),alpha):
+            return None
+        return rendered,alpha,product
+    except Exception as error:
+        app.app.logger.warning('Could not verify production print mask: %s',type(error).__name__)
+        return None
 
 
 def background_selection(objects):
@@ -289,7 +334,8 @@ def install(app, store, admin, actor, signer):
         data = request.form if multipart else (request.get_json() or {})
         claim=signer.loads(data.get('work',''),max_age=8*3600)
         if not claim.get('pixel') or claim['order']!=order_id or claim['actor']!=actor():raise ValueError('編輯工作副本不符')
-        current=row(rows(order_id),claim['version'])
+        versions=rows(order_id)
+        current=row(versions,claim['version'])
         if current['content_hash']!=claim['hash']:raise ValueError('編輯工作副本不符')
         base=current['document'];raw=read(app,base['basePath'])
         if sha(raw)!=base['baseSha']:raise ValueError('V1 原圖雜湊不符')
@@ -304,11 +350,13 @@ def install(app, store, admin, actor, signer):
             overlay, erase = decode(data.get('overlay')), decode(data.get('erase'))
             objects = copy.deepcopy(data.get('objects'))
         validate({'render_contract_version':'editable-text-v1','orderDesignVersion':1,'logicalCanvas':dict(zip(('width','height'),[n/base['factor'] for n in base['size']])),'objects':objects})
-        output,proof=compose(raw,overlay,erase,allow_draft_expansion=True,backdrop=background_selection(objects))
+        mask=verified_print_mask(app,order_id,versions[0]['document'],raw)
+        output,proof=compose(raw,overlay,erase,allow_draft_expansion=True,backdrop=background_selection(objects),
+                             print_alpha=mask[1] if mask else None)
         if not proof['bounds'] and base['outputSha']==base['baseSha']:raise ValueError('沒有可保存的修補內容')
         archived = {
             asset_url(order_id, version['version'], sha(o['src'].encode())): o['src']
-            for version in rows(order_id) if version['document'].get('mode') == 'pixel-v1'
+            for version in versions if version['document'].get('mode') == 'pixel-v1'
             for o in nodes({'objects':version['document']['objects']}) if o.get('type')=='image'
         }
         total=0
@@ -326,11 +374,14 @@ def install(app, store, admin, actor, signer):
                 total+=len(source)
                 if total>70000000:raise ValueError('新增素材容量過大')
                 o['src']=persist_asset(app,order_id,source)
-        # Preserve the original print snapshot, but a draft that changes pixels
-        # beyond V1's proven alpha cannot be authorized for real vendor send.
-        original_profile=rows(order_id)[0]['document'].get('profile')
+        profile=None
+        if mask:
+            mask_png,_,product=mask
+            proof['printMask']={'path':persist_asset(app,order_id,mask_png),'sha256':sha(mask_png),
+                                'sourceSha256':sha(product['mask'])}
+            profile=product['historical']
         d={**base,'objects':objects,'outputPath':persist_asset(app,order_id,output),'outputSha':sha(output),
-           'profile':None if proof['alphaExpansion'] else original_profile,'proof':proof}
+           'profile':profile,'proof':proof}
         result=store.append(order_id,claim['version'],d,actor(),claim['id'])
         if not result['ok']:return app.no_cache_json({'status':'error','msg':'其他店員已保存，請重新開啟；目前畫布仍保留'},409)
         return opened(order_id,row(rows(order_id),result['version']))
@@ -376,19 +427,21 @@ def install(app, store, admin, actor, signer):
         if versions[-1]['version']!=r['version']:raise ValueError('已有更新設計版本，請重新比較並確認')
         d=artwork_document(r['document'])
         if not d.get('outputPath'):raise ValueError(d.get('reason') or '這個版本尚未產生可驗證的生產圖')
-        if d.get('mode')=='pixel-v1' and (d.get('proof') or {}).get('alphaExpansion'):
-            raise ValueError('修改版超出 V1 透明邊界，禁止送印')
+        if d.get('mode')=='pixel-v1' and not (d.get('proof') or {}).get('printMask'):
+            raise ValueError('此草稿尚未依可驗證的商品刀圖產生生產圖，禁止送印')
         if not d.get('profile'):raise ValueError('缺少與 V1 雜湊相符的歷史列印定位，禁止送印')
         raw=read(app,d['outputPath'])
         if sha(raw)!=d['outputSha']:raise ValueError('V2 生產圖雜湊不符')
         output_image=png(raw,d['size'],True)
         original=read(app,d['basePath'])
         if sha(original)!=d['baseSha']:raise ValueError('V1 生產圖雜湊不符')
-        original_image=png(original,d['size'],True)
+        png(original,d['size'],True)
         if d.get('mode')=='pixel-v1':
-            transparent=original_image.getchannel('A').point(lambda a: 0 if a else 255)
-            if ImageChops.multiply(output_image.getchannel('A'),transparent).getbbox():
-                raise ValueError('修改版超出 V1 透明邊界，禁止送印')
+            proof=d['proof']['printMask']
+            mask=read(app,proof['path'])
+            if sha(mask)!=proof['sha256'] or outside_print_mask(output_image.getchannel('A'),
+                                                               png(mask,d['size']).getchannel('A')):
+                raise ValueError('生產圖含有刀圖以外或鏡頭孔的像素，禁止送印')
         app.print_center._assert_order_printable(app.print_center._order(order_id))
         return r
 
