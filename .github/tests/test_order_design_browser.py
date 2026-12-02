@@ -186,7 +186,7 @@ def run(legacy=False):
                         assert '無法重新編輯此訂單' in page.locator('body').inner_text()
                         page.on('dialog',lambda dialog:dialog.accept())
                         page.get_by_text('建立獨立重製草稿（不恢復舊圖層）',exact=True).click()
-                        wait(page,"document.querySelector('#order-design-save')?.disabled===false")
+                        page.locator('#order-design-save:enabled').wait_for(state='visible')
                         assert page.evaluate('canvas.getObjects().length')==0
                         assert '全新重製' in page.locator('#order-design-status').inner_text()
                         page.evaluate("()=>{canvas.add(new fabric.Rect({left:20,top:20,width:30,height:40,fill:'red'}));recordHistory()}")
