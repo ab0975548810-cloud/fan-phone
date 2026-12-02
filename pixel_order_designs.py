@@ -213,12 +213,10 @@ def install(app, store, admin, actor, signer):
         for key in ('basePath','outputPath'):
             d[key]=asset_url(order_id,r['version'],key)
         d['previewPath']=asset_url(order_id,r['version'],'preview')
-        from order_cutline import proof
         order=app.commerce.store.order(order_id) or {}
         d['modelName']=order.get('model_name')
         d['styleName']=order.get('style_name')
-        if proof(app,order_id,r['document']):
-            d['cutlinePath']=asset_url(order_id,r['version'],'cutline')
+        d['guidePath']=asset_url(order_id,r['version'],'product-guide')
         token=signer.dumps({'pixel':True,'order':order_id,'version':r['version'],'hash':r['content_hash'],'actor':actor(),'id':uuid.uuid4().hex})
         return app.no_cache_json({'status':'success','design':d,'version':r['version'],'hash':r['content_hash'],'work':token})
 
@@ -272,11 +270,13 @@ def install(app, store, admin, actor, signer):
             raw=read(app,d['basePath'])
             if sha(raw)!=d['baseSha']:raise ValueError('原生產圖片雜湊不符')
             raw=lightweight_preview(raw)
-        elif name=='cutline':
-            from order_cutline import aligned_overlay, proof
-            paths=proof(app,order_id,d)
-            if not paths:raise ValueError('缺少可核對的原始刀圖')
-            raw=aligned_overlay(app,paths,d['size'])
+        elif name=='product-guide':
+            from order_cutline import product_guide
+            # Alignment belongs to the immutable base, even when a later
+            # draft has lost send eligibility because its alpha expanded.
+            original=rows(order_id)[0]['document']
+            guide, notice=product_guide(app,order_id,original)
+            return app.no_cache_json({'status':'success','guide':guide,'notice':notice})
         else:
             if name not in paths:raise ValueError('素材不存在')
             raw=read(app,paths[name])

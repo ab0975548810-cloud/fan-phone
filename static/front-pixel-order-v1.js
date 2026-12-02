@@ -67,6 +67,45 @@
   }
   const api=async(path,data)=>{const binary=data instanceof FormData;const r=await fetch(root+path,{method:'POST',headers:binary?{'X-Order-Design':'1'}:{'Content-Type':'application/json','X-Order-Design':'1'},body:binary?data:JSON.stringify(data||{})});if(r.status===413)throw Error('修改內容超過上傳容量，請減少新增圖片後再儲存');const j=await r.json();if(!r.ok||j.status!=='success')throw Error(j.msg||'操作失敗，原圖未變更');return j;};
   const status=message=>{document.getElementById('pixel-status').textContent=message;};
+  async function loadProductGuide(path){
+    const notice=document.getElementById('pixel-guide-status');
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),20000);
+    try{
+      const response=await fetch(path,{signal:controller.signal});
+      if(!response.ok)throw Error('商品預覽無法載入');
+      const {guide,notice:reason}=await response.json();
+      if(!guide){notice.textContent=reason;return;}
+      const overlay=document.getElementById('phone-mask'),shell=document.getElementById('canvas-shell');
+      const mask=new Image();
+      mask.src=guide.mask;
+      await mask.decode();
+      // Use the same guide artwork and full-frame mapping as the storefront.
+      // The Fabric canvas stays in the cropped 720 DPI coordinate system.
+      const preview=new Image();
+      preview.src=guide.preview;
+      await preview.decode();
+      const [left,top,width,height]=guide.crop;
+      const position={left:`${-left/width*100}%`,top:`${-top/height*100}%`,
+        right:'auto',bottom:'auto',width:`${100/width}%`,height:`${100/height}%`,display:'block'};
+      const boundary=document.createElement('img');
+      boundary.id='print-area-guide';boundary.alt='';
+      boundary.setAttribute('aria-hidden','true');
+      const guideScale=Math.min(1,900/Math.max(mask.naturalWidth,mask.naturalHeight));
+      const raster=BenfuwanPrintMask.renderEditorGuide(mask,Math.max(1,Math.round(mask.naturalWidth*guideScale)),
+        Math.max(1,Math.round(mask.naturalHeight*guideScale)),1);
+      boundary.src=raster.toDataURL('image/png');raster.width=raster.height=1;
+      Object.assign(boundary.style,position,{position:'absolute',objectFit:'fill',pointerEvents:'none',zIndex:'0'});
+      shell.prepend(boundary);canvas.wrapperEl.style.zIndex='1';
+      overlay.src=preview.src;
+      overlay.alt=guide.source==='archive'?'原訂單商品預覽':'商品後台上傳的預覽';
+      Object.assign(overlay.style,position);
+      shell.classList.add('bf-pixel-product-frame');
+      canvas.__bfProductFrame={left,top,width,height};
+      window.BenfuwanEditorAccess?.fitCanvas?.();
+    }catch(_){notice.textContent='商品預覽或刀圖暫時無法載入，請重新開啟後核對。';}
+    finally{clearTimeout(timer);}
+  }
   window.submitOrder=()=>toast('修補模式不建立銷售訂單');window.confirmDesignToCart=()=>save();
   window.openPreview=()=>compare();
   window.startNewDesign=()=>false;
@@ -302,8 +341,8 @@
     showPage('page-editor');
     const finish=document.querySelector('#page-editor .done');finish.disabled=true;
     finish.onclick=()=>save(true);
-    const style=document.createElement('style');style.textContent='#page-editor #canvas-shell{border-radius:0!important}#page-editor #safe-guide{display:none!important}';document.head.append(style);
-    const tools=BenfuwanRevisionReview.toolbar('', '<span id="pixel-status" role="status">正在讀取原生產圖…</span> <span id="pixel-recovery" aria-live="polite"></span>');
+    const style=document.createElement('style');style.textContent='#page-editor #canvas-shell{border-radius:0!important}#page-editor #safe-guide{display:none!important}#page-editor #canvas-shell.bf-pixel-product-frame{overflow:visible;background:transparent;box-shadow:none}';document.head.append(style);
+    const tools=BenfuwanRevisionReview.toolbar('', '<span id="pixel-status" role="status">正在讀取原生產圖…</span> <span id="pixel-print-status" aria-live="polite"></span> <span id="pixel-guide-status" aria-live="polite"></span> <span id="pixel-recovery" aria-live="polite"></span>');
     tools.append(button('儲存草稿','pixel-save',()=>save()),button('版本紀錄','pixel-review',compare));
     tools.append(button('點選原圖素材（提取成圖層）','pixel-extract',()=>{if(!work||busy)return;contour=null;manualSelecting=false;firstCorner=null;selecting=!selecting;updateSelectionMode();status(selecting?'請點一下原始圖案。再次按此鍵取消。':'已取消原圖選取。');}));
     tools.append(button('手動框選素材（點兩個角落）','pixel-rectangle',()=>{if(!work||busy)return;contour=null;manualSelecting=!manualSelecting;selecting=false;firstCorner=null;updateSelectionMode();status(manualSelecting?'請依序點選圖案範圍的左上、右下兩角；可能會切到相鄰圖案，需人工檢查。':'已取消手動框選。');}));
@@ -335,13 +374,6 @@
       document.getElementById('editor-model').textContent=ctx.modelName;document.getElementById('editor-style').textContent=ctx.styleName;
       editorURL.hash='editor';history.replaceState({page:'page-editor'},'',editorURL);showPage('page-editor');initCanvas();editorHasSession=true;
       canvas.setDimensions({width:d.size[0]/d.factor,height:d.size[1]/d.factor});canvas.backgroundColor='transparent';canvas.clipPath=null;
-      const cutline=document.getElementById('phone-mask');
-      let guideMissing=!d.cutlinePath;
-      if(d.cutlinePath){
-        cutline.src=d.cutlinePath;cutline.style.display='block';cutline.alt='原訂單刀圖';
-        try{await cutline.decode();}
-        catch(_){guideMissing=true;cutline.removeAttribute('src');cutline.style.display='none';}
-      }
       baseClip=new fabric.Rect({left:0,top:0,width:d.size[0]/d.factor,height:d.size[1]/d.factor,absolutePositioned:true});
       // BackgroundImage is outside the selectable object list and all layer controls.
       await new Promise((ok,no)=>fabric.Image.fromURL(d.previewPath||d.basePath,im=>{if(!im)return no(Error('V1 預覽圖載入失敗'));originalPreview=im.getElement();im.set({scaleX:canvas.getWidth()/im.width,scaleY:canvas.getHeight()/im.height,selectable:false,evented:false});originalBackground=im;im.objectCaching=false;canvas.setBackgroundImage(im,ok);},{crossOrigin:'anonymous'}));
@@ -430,7 +462,10 @@
         ctx.beginPath();contour.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y));ctx.closePath();ctx.stroke();
         for(const [x,y] of contour)ctx.fillRect(x-2,y-2,4,4);ctx.restore();
       });
-      window.BenfuwanEditorAccess?.fitCanvas?.();canvas.renderAll();status('正在編輯 V'+work.version+(guideMissing?' · 此訂單缺少可讀取的原始刀圖':'')+(recovered?' · 已復原此裝置的未儲存草稿。':''));
+      window.BenfuwanEditorAccess?.fitCanvas?.();canvas.renderAll();status('正在編輯 V'+work.version+(recovered?' · 已復原此裝置的未儲存草稿。':''));
+      if(!d.profile)document.getElementById('pixel-print-status').textContent=d.proof?.alphaExpansion
+        ?'此版本超出原圖透明安全範圍，禁止送印。':'缺少可驗證的歷史列印定位，禁止送印。';
+      void loadProductGuide(d.guidePath);
     }catch(e){navigate('page-editor');status(e.message);document.getElementById('pixel-save').disabled=true;}
   }
   window.addEventListener('pagehide',event=>{

@@ -83,6 +83,41 @@ class PixelTests(unittest.TestCase):
             'work':first['work'],'x':22,'y':31})
         self.assertEqual(blocked.status_code,403)
         self.assertEqual(app.commerce.store.order(self.order),self.original)
+
+    def test_catalog_guide_requires_frozen_geometry_and_valid_mask(self):
+        from order_cutline import GEOMETRY
+        work=self.open()
+        order=app.commerce.store.order(self.order)
+        production={**dict(zip(('print_w','print_h','print_x','print_y','print_angle'),
+                               (self.source[key] for key in GEOMETRY))),
+                    'print_line_img':'fixture://print.png','preview_mask_img':'fixture://preview.png'}
+        shop={'models':[{'id':order['model_id'],'case_profiles':{order['style_id']:production}}]}
+        mask=Image.new('RGBA',(88,164))
+        ImageDraw.Draw(mask).rectangle((8,10,79,153),fill='white')
+        preview=Image.new('RGBA',(88,164))
+        ImageDraw.Draw(preview).rectangle((0,0,87,163),outline='red',width=3)
+        images={'fixture://print.png':encode(mask),'fixture://preview.png':encode(preview)}
+        with mock.patch.object(app,'cloud_get_json',return_value=shop), mock.patch(
+                'order_cutline.public_image',side_effect=lambda _,url:images[url]):
+            url=work['design']['guidePath']
+            response=self.client.get(url)
+            guide=response.json['guide']
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(app.app.test_client().get(url).status_code,401)
+            self.assertEqual(guide['source'],'catalog')
+            self.assertEqual(guide['crop'],[8/88,10/164,72/88,144/164])
+            self.assertEqual(Image.open(io.BytesIO(base64.b64decode(guide['preview'].split(',')[1]))).getpixel((0,0)),
+                             (255,0,0,255))
+            production['print_x']+=1
+            mismatch=self.client.get(url).json
+            self.assertIsNone(mismatch['guide'])
+            self.assertIn('座標',mismatch['notice'])
+            production['print_x']-=1
+            ImageDraw.Draw(mask).rectangle((40,80,55,100),fill=(0,0,0,0))
+            images['fixture://print.png']=encode(mask)
+            self.assertIn('透明範圍',self.client.get(url).json['notice'])
+        self.assertEqual(app.commerce.store.order(self.order),self.original)
+        self.assertEqual(self.fx.fake.calls,[])
         self.assertEqual(app.commerce.read(),self.finance)
 
     def test_pixels_no_expansion_and_wrong_size(self):

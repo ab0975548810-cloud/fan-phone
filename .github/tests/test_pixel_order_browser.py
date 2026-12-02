@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright
 from werkzeug.serving import make_server
 import test_pixel_orders as fixtures
+from order_cutline import GEOMETRY
 from test_order_design_browser import wait
 from admin_perf_patch import install as install_admin_perf
 install_admin_perf(fixtures.app)
@@ -15,21 +16,42 @@ install_admin_perf(fixtures.app)
 def run():
     with sync_playwright() as p:
         browser=getattr(p,os.environ.get('BROWSER_ENGINE','webkit')).launch()
-        for size,width in (((2030,4241),390),((1165,615),1280)):
+        for size,width,archived in (((2030,4241),390,True),((1899,1049),1280,False)):
             fx=fixtures.PixelTests();fx.setUp();app=fixtures.app
             order=app.commerce.store.order(fx.order);raw=fixtures.picture(size)
             Path(app.SAVE_DIR,order['print_path']).write_bytes(raw)
             with app.print_center.store.connection(True) as db:
                 db.execute('UPDATE print_jobs SET artwork_sha256=?,width_mm=?,height_mm=? WHERE id=?',(fixtures.sha(raw),size[0]*25.4/720,size[1]*25.4/720,fx.source['id']))
             original_job=app.print_center.store.job(fx.source['id']);finance=copy.deepcopy(app.commerce.read())
-            cutline=Image.new('RGBA',(180,240))
-            ImageDraw.Draw(cutline).rectangle((18,24,161,215),fill=(0,255,0,96))
+            frame=(180,240) if archived else (156,87)
+            cutline=Image.new('RGBA',frame)
+            ImageDraw.Draw(cutline).rectangle((8,5,frame[0]-6,frame[1]-4),fill=(0,255,0,96))
+            preview=Image.new('RGBA',frame)
+            ImageDraw.Draw(preview).rectangle((0,0,frame[0]-1,frame[1]-1),outline=(230,80,20,255),width=3)
             cutline_path=f'orders_{fx.order}_sources_archived.png'
-            Path(app.SAVE_DIR,cutline_path).write_bytes(fixtures.encode(cutline))
-            order['design_json']={'modelId':order['model_id'],'styleId':order['style_id'],
-                'production':{'printW':original_job['width_mm'],'printH':original_job['height_mm'],'maskPath':cutline_path},
-                'editorContext':{'previewPath':cutline_path,'printX':original_job['left_mm'],
-                                 'printY':original_job['top_mm'],'printAngle':original_job['angle']}}
+            if archived:
+                preview_path=f'orders_{fx.order}_sources_preview.png'
+                Path(app.SAVE_DIR,cutline_path).write_bytes(fixtures.encode(cutline))
+                Path(app.SAVE_DIR,preview_path).write_bytes(fixtures.encode(preview))
+                order['design_json']={'modelId':order['model_id'],'styleId':order['style_id'],
+                    'production':{'printW':original_job['width_mm'],'printH':original_job['height_mm'],'maskPath':cutline_path},
+                    'editorContext':{'previewPath':preview_path,'printX':original_job['left_mm'],
+                                     'printY':original_job['top_mm'],'printAngle':original_job['angle']}}
+            else:
+                order['design_json']={}
+                shop,_=fx.fx.shop_snapshot()
+                model=next(m for m in shop['models'] if m['id']==order['model_id'])
+                model.update(product_type='camera_film',direct_style_id=order['style_id'])
+                production=model['case_profiles'][order['style_id']]
+                production.update(zip(('print_w','print_h','print_x','print_y','print_angle'),
+                                      (original_job[key] for key in GEOMETRY)))
+                read_config=app.cloud_get_json
+                config=patch.object(app,'cloud_get_json',side_effect=lambda key,*a,**kw:
+                                    shop if key=='shop_data' else read_config(key,*a,**kw))
+                config.start();fx.addCleanup(config.stop)
+                sources={production['print_line_img']:fixtures.encode(cutline),production['preview_mask_img']:fixtures.encode(preview)}
+                provider=patch('order_cutline.public_image',side_effect=lambda _,url:sources[url])
+                provider.start();fx.addCleanup(provider.stop)
             with app.commerce.store.connection() as db:
                 db.execute('UPDATE orders SET value=? WHERE id=?',(json.dumps(order),fx.order))
                 db.commit()
@@ -45,8 +67,12 @@ def run():
                 page.locator('#pixel-status').filter(has_text='正在編輯 V1').wait_for()
                 assert '?pixel=1' in page.url
                 assert page.locator('#pixel-tools').count()==0
-                assert page.locator('#phone-mask').evaluate("img=>img.complete&&img.naturalWidth>0&&getComputedStyle(img).pointerEvents==='none'")
-                assert page.locator('#phone-mask').get_attribute('src').endswith('/cutline')
+                expected_alt='原訂單商品預覽' if archived else '商品後台上傳的預覽'
+                page.get_by_role('img',name=expected_alt,exact=True).wait_for()
+                wait(page,"document.querySelector('#phone-mask')?.complete")
+                assert page.locator('#phone-mask').evaluate("img=>img.naturalWidth>0&&getComputedStyle(img).pointerEvents==='none'")
+                assert page.locator('#print-area-guide').evaluate("img=>getComputedStyle(img).pointerEvents==='none'")
+                assert page.locator('#phone-mask').evaluate("img=>img.getBoundingClientRect().width>document.querySelector('#main-canvas').getBoundingClientRect().width")
                 assert page.evaluate('canvas.getObjects().length')==0
                 assert page.evaluate('canvas.backgroundImage.selectable===false')
                 assert page.locator('#canvas-shell').evaluate("el=>getComputedStyle(el).borderRadius==='0px'")
@@ -105,6 +131,7 @@ def run():
                 page.screenshot(path=str(evidence/(browser.browser_type.name+'-'+str(size[0])+'-editor.png')))
                 c.close();c=context(1280 if width==390 else 390);page=c.new_page();page.goto(base+'/admin/order-design/'+child)
                 wait(page,"document.querySelector('#pixel-status')?.textContent.includes('正在編輯 V1')")
+                page.get_by_role('img',name=expected_alt,exact=True).wait_for()
                 assert page.evaluate('canvas.getObjects().length')==6
                 page.locator('#pixel-review').click();page.locator('#pixel-compare').wait_for()
                 page.screenshot(path=str(evidence/(browser.browser_type.name+'-'+str(size[0])+'-compare.png')))
