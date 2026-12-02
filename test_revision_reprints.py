@@ -88,6 +88,27 @@ class RevisionReprintTests(unittest.TestCase):
             self.assertEqual(self.client.post(root+'/finish',headers=HEAD,json=self.payload(result.json)).status_code,422)
         self.assertEqual(self.fx.fixture.fake.calls,[])
 
+    def test_layered_remake_can_be_edited_and_remade_again(self):
+        order,_=self.prepare('camera_film')
+        finance=copy.deepcopy(app.commerce.read())
+        receive='/api/Device/receiveTask'
+        child=order
+        with mock.patch.dict(os.environ,{'ORDER_REMAKE_ENABLED':'true','ORDER_PIXEL_REPRINT_ENABLED':'true'}):
+            for response_id in ('layered-child','layered-grandchild'):
+                saved=self.revised(child)
+                fake=self.fx.fixture.fake
+                fake.responses[receive]={'code':0,'data':{'taskid':response_id,'status':0}}
+                response=self.client.post(f'/api/admin/order-design/{child}/revision/finish',headers=HEAD,
+                    json={key:saved[key] for key in ('version','hash')})
+                self.assertEqual(response.status_code,200,response.json)
+                new_id=response.json['orderId']
+                opened=self.fx.open(new_id)
+                self.assertEqual((opened['version'],len(opened['design']['objects'])),(1,2))
+                self.assertEqual(app.commerce.store.order(new_id)['remake_source_id'],child)
+                child=new_id
+        self.assertEqual(app.commerce.read(),finance)
+        self.assertEqual([path for path,_ in self.fx.fixture.fake.calls],[receive,receive])
+
     def test_finish_retries_definitive_failure_on_the_same_job(self):
         order,source=self.prepare()
         saved=self.revised(order)

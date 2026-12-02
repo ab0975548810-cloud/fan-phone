@@ -17,11 +17,21 @@
     }
     return result;
   }
+  function toolbar(content, message){
+    const original=document.querySelector('#page-editor > .toolbar');
+    const status=document.createElement('div');status.className='order-editor-message';status.innerHTML=message;
+    const tools=document.createElement('div');tools.className='order-editor-tools';tools.setAttribute('aria-label','訂單編輯工具');
+    tools.innerHTML=content;
+    original.before(status,tools);
+    style.textContent+='.order-editor-message{background:#fff;padding:2px 10px;font-size:11px;line-height:1.35;max-height:44px;overflow:auto}.order-editor-message:empty{display:none}.order-editor-tools{display:flex;flex:none;overflow:auto;gap:5px;padding:3px 7px;background:#fff;border-top:1px solid var(--line)}.order-editor-tools button{white-space:nowrap;min-height:36px;padding:4px 9px;border:1px solid var(--line);border-radius:10px;background:#fff;color:#73475a;font-size:12px}.order-editor-tools button[aria-pressed=true]{background:#fff0f5;color:#a5365e;border-color:#f38fb1}';
+    return tools;
+  }
   window.BenfuwanRevisionReview={
+    toolbar,
     finish:(orderId,work)=>api(orderId,'/finish',work),
     returnToOrders(orderId,result){
       try{sessionStorage.setItem('bf-revision-sent',JSON.stringify({
-        orderId,version:result.version,task:result.vendorTaskId
+        orderId:result.orderId||orderId,version:result.version,task:result.vendorTaskId,remake:!!result.orderId
       }));}catch(_){}
       location.assign('/admin');
     },

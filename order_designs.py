@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from functools import wraps
 
-from flask import request, session, send_file
+from flask import redirect, request, session, send_file
 from itsdangerous import URLSafeTimedSerializer, BadSignature
 
 from editable_stickers import FONTS, ROOT, nodes, validate, image_bytes, store_generated
@@ -273,6 +273,15 @@ def install(app):
     @app.app.route('/admin/order-design/<order_id>')
     @admin
     def page(order_id):
+        if request.args.get('pixel') != '1':
+            if not re.fullmatch(r'[A-Za-z0-9-]{1,100}',order_id):
+                raise ValueError('訂單識別無效')
+            order=app.commerce.store.order(order_id)
+            if not order:
+                return app.no_cache_json({'status':'error','msg':'訂單不存在'},404)
+            versions=store.rows(order_id)
+            if versions and versions[-1]['document'].get('mode')=='pixel-v1':
+                return redirect(request.path+'?pixel=1')
         response=app.send_from_directory(str(ROOT),'index.html')
         response.headers['Cache-Control']='no-store'
         return response
@@ -326,7 +335,19 @@ def install(app):
         if not rows:
             order=app.commerce.store.order(order_id)
             if not order:return app.no_cache_json({'status':'error','msg':'訂單不存在'},404)
-            design=archive(app,order)
+            try:
+                design=archive(app,order)
+            except ValueError:
+                # Prefer an exact existing PNG if historical recovery evidence
+                # was unavailable. Never replace a verified revision with it.
+                if order.get('print_path'):
+                    from pixel_order_designs import png
+                    try:png(read(app,order['print_path']),dpi=True)
+                    except (OSError,SyntaxError,ValueError):pass
+                    else:
+                        return app.no_cache_json({'status':'error','code':'PIXEL_SOURCE_AVAILABLE',
+                            'msg':'使用原始生產圖開啟編輯器'},422)
+                raise
             store.append(order_id,0,design,actor(),'original')
             rows=store.rows(order_id)
         latest=rows[-1];check_restore(latest['document'])
@@ -336,6 +357,34 @@ def install(app):
         return app.no_cache_json({'status':'success','orderId':order_id,'version':latest['version'],'hash':latest['content_hash'],'work':work,
             'design':materialize(order_id,latest['version'],latest['document']),
             'versions':[{k:r[k] for k in ('version','actor','created_at','content_hash')} for r in rows]})
+
+    @app.app.route('/api/admin/order-design/<order_id>/saved-preview/<int:version>')
+    @admin
+    def saved_preview(order_id,version):
+        from pixel_order_designs import png
+        order=app.commerce.store.order(order_id)
+        row=next((row for row in store.rows(order_id) if row['version']==version),None) if order else None
+        if not row:
+            return app.no_cache_json({'status':'error','msg':'找不到設計版本'},404)
+        document=row['document']
+        check_restore(document)
+        proof=document.get('revisionPrint') or {}
+        path=proof.get('outputPath') or proof.get('previewPath')
+        expected=proof.get('outputSha') or proof.get('previewSha')
+        if version==1 and not path:
+            path=order.get('print_path')
+        if not path:
+            return app.no_cache_json({'status':'error','msg':'此版本沒有保存的預覽圖'},404)
+        try:
+            raw=read(app,path);png(raw,proof.get('size') or proof.get('previewSize'),True)
+        except (ValueError,SyntaxError,OSError):
+            return app.no_cache_json({'status':'error','msg':'已保存的預覽圖無法解碼'},422)
+        if expected and hashlib.sha256(raw).hexdigest()!=expected:
+            raise ValueError('已保存預覽圖與版本雜湊不符')
+        response=send_file(io.BytesIO(raw),mimetype='image/png')
+        response.headers['Cache-Control']='private, no-store'
+        response.headers['X-Content-Type-Options']='nosniff'
+        return response
 
     @app.app.route('/api/admin/order-design/<order_id>/assets/<int:version>/<asset>')
     @admin

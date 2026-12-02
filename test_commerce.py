@@ -556,4 +556,8 @@ if __name__ == '__main__':
     import subprocess, sys
     revision_test='.github/tests/test_order_design_postgres.py' if os.environ.get('TEST_POSTGRES_DSN') else 'test_order_designs.py'
     subprocess.run([sys.executable,str(Path(__file__).parent/revision_test)],check=True)
-    unittest.main(verbosity=2)
+    suite = unittest.main(verbosity=2, exit=False)
+    if not suite.result.wasSuccessful():
+        sys.exit(1)
+    if os.environ.get('TEST_POSTGRES_DSN'):
+        subprocess.run([sys.executable,str(Path(__file__).parent/'.github/tests/test_remanufacture_postgres.py')],check=True)

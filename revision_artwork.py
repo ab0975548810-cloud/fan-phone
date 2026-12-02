@@ -44,8 +44,14 @@ def prepare(app, order_id, original, candidate):
     from pixel_order_designs import historical_profile, png, sha
     unavailable = {'mode': 'layered-v1', 'profile': None}
     try:
+        output = render_revision(app, order_id, candidate)
+        output_image = png(output, dpi=True)
+        preview_path = persist_asset(app, order_id, output)
+        unavailable.update(previewPath=preview_path, previewSha=sha(output), previewSize=list(output_image.size))
         jobs = app.print_center.store.jobs_for_order(order_id)
-        if not any(j.get('profile_complete') and not j.get('manual_independent') for j in jobs):
+        is_remake = order_id.startswith('MK-') and bool((app.commerce.store.order(order_id) or {}).get('remake_source_id'))
+        if not any(j.get('profile_complete') and (not j.get('manual_independent') or
+                   (is_remake and j.get('attempt_no') == 1)) for j in jobs):
             return {**unavailable, 'reason': '缺少原始列印任務定位證據；草稿已保存，禁止送印'}
         check_restore(original)
         protect_layers(original, candidate)
@@ -58,11 +64,11 @@ def prepare(app, order_id, original, candidate):
         actual = read(app, source['artwork_path'])
         if sha(actual) != sha(base_raw):
             raise ValueError('原始列印任務的生產圖雜湊不符')
-        output = render_revision(app, order_id, candidate)
-        png(output, base_image.size, True)
+        if output_image.size != base_image.size:
+            raise ValueError('修改版與歷史生產圖尺寸不符')
         return {'mode': 'layered-v1', 'profile': profile, 'dpi': 720,
                 'basePath': persist_asset(app, order_id, actual), 'baseSha': sha(actual),
-                'outputPath': persist_asset(app, order_id, output), 'outputSha': sha(output),
+                'outputPath': preview_path, 'outputSha': sha(output),
                 'size': list(base_image.size), 'proof': {'historicalV1Exact': True, 'frozenGeometry': True}}
     except Exception as exc:
         # Proof availability must not discard an already validated staff draft.
