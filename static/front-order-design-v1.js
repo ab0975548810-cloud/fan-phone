@@ -36,6 +36,41 @@
   let work=null,saving=false,ready=false,dirty=false,generation=0;
   const orderId=decodeURIComponent(location.pathname.split('/').pop());
   const root='/api/admin/order-design/'+encodeURIComponent(orderId);
+  const livePreview=window.openPreview;
+  let savedPreview=null;
+  window.openPreview=function(){
+    if(savedPreview)return savedPreview;
+    if(!work||!ready||dirty)return livePreview.apply(this,arguments);
+    const version=work.version,target=canvas;
+    savedPreview=(async()=>{
+      setBusy(true,'正在讀取已儲存的 720 DPI 生產圖…');
+      ctx.printBase64=ctx.mockupBase64=ctx.productionMeta=null;
+      try{
+        const response=await fetch(root+'/saved-preview/'+version,{cache:'no-store'});
+        if(response.status===404)return await livePreview();
+        if(!response.ok)throw Error('已儲存的生產圖暫時無法驗證');
+        const blob=await response.blob();
+        const dimensions=new DataView(await blob.slice(16,24).arrayBuffer());
+        const data=await new Promise((resolve,reject)=>{
+          const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;
+          reader.readAsDataURL(blob);
+        });
+        if(dirty||work.version!==version||canvas!==target)return await livePreview();
+        const width=dimensions.getUint32(0),height=dimensions.getUint32(4);
+        ctx.printBase64=ctx.mockupBase64=data;
+        ctx.productionMeta={dpi:720,ppm:28.3464567,width,height};
+        document.querySelector('.design-checker').style.aspectRatio=width+' / '+height;
+        const overlay=document.getElementById('preview-phone-mask');
+        if(overlay)overlay.style.display='none';
+        document.getElementById('preview-image').src=data;
+        document.getElementById('preview-title').textContent=[ctx.modelName,ctx.styleName].filter(Boolean).join('・');
+        document.querySelector('.preview-info p').textContent='此預覽來自已儲存的 720 DPI 圖檔。送印須另通過歷史定位驗證。';
+        navigate('page-preview');
+      }catch(error){toast(error.message||'已儲存的生產圖無法讀取');}
+      finally{setBusy(false);savedPreview=null;}
+    })();
+    return savedPreview;
+  };
   // This tab never reads or writes the customer's local cart/draft database.
   window.idbGet=async()=>null;window.idbSet=async()=>{};window.idbDel=async()=>{};
   window.submitOrder=()=>toast('此處只保存設計修改，不建立銷售訂單');

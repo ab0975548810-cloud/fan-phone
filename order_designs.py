@@ -358,6 +358,34 @@ def install(app):
             'design':materialize(order_id,latest['version'],latest['document']),
             'versions':[{k:r[k] for k in ('version','actor','created_at','content_hash')} for r in rows]})
 
+    @app.app.route('/api/admin/order-design/<order_id>/saved-preview/<int:version>')
+    @admin
+    def saved_preview(order_id,version):
+        from pixel_order_designs import png
+        order=app.commerce.store.order(order_id)
+        row=next((row for row in store.rows(order_id) if row['version']==version),None) if order else None
+        if not row:
+            return app.no_cache_json({'status':'error','msg':'找不到設計版本'},404)
+        document=row['document']
+        check_restore(document)
+        proof=document.get('revisionPrint') or {}
+        path=proof.get('outputPath') or proof.get('previewPath')
+        expected=proof.get('outputSha') or proof.get('previewSha')
+        if version==1 and not path:
+            path=order.get('print_path')
+        if not path:
+            return app.no_cache_json({'status':'error','msg':'此版本沒有保存的預覽圖'},404)
+        try:
+            raw=read(app,path);png(raw,proof.get('size') or proof.get('previewSize'),True)
+        except (ValueError,SyntaxError,OSError):
+            return app.no_cache_json({'status':'error','msg':'已保存的預覽圖無法解碼'},422)
+        if expected and hashlib.sha256(raw).hexdigest()!=expected:
+            raise ValueError('已保存預覽圖與版本雜湊不符')
+        response=send_file(io.BytesIO(raw),mimetype='image/png')
+        response.headers['Cache-Control']='private, no-store'
+        response.headers['X-Content-Type-Options']='nosniff'
+        return response
+
     @app.app.route('/api/admin/order-design/<order_id>/assets/<int:version>/<asset>')
     @admin
     def asset_file(order_id,version,asset):
