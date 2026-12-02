@@ -1285,6 +1285,8 @@ class PrintService:
                 503,
             )
         order = self._order(order_id)
+        if order.get("remake_source_id"):
+            raise PrintError("REVISION_REVIEW_REQUIRED", "重製訂單請由編輯器完成，或查核原派送紀錄")
         self._assert_order_printable(order)
         attempts = self.store.jobs_for_order(order_id)
         if attempts:

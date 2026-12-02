@@ -88,12 +88,11 @@
     catch(error){toast(error.message);document.getElementById('order-design-status').textContent=error.message;}
   }
   async function boot(){
+    showPage('page-editor');
     const finish=document.querySelector('#page-editor .done');finish.disabled=true;
     finish.onclick=()=>save(true);
-    const panel=document.createElement('div');panel.id='order-design-banner';
-    panel.innerHTML='<strong>訂單設計修改</strong> <span id="order-design-status" role="status">正在驗證原始設計…</span><button id="order-design-save" disabled>儲存草稿</button><button id="order-design-review" disabled>版本紀錄</button>';
-    const style=document.createElement('style');style.textContent='#order-design-banner{background:#fff3db;padding:8px;font-size:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}#order-design-save{margin-left:auto;min-height:40px;border:1px solid #ad4770;background:white;border-radius:12px;color:#ad4770;padding:6px 12px}#page-editor .topbar{flex-wrap:wrap}';document.head.append(style);
-    document.querySelector('#page-editor > .top')?.after(panel);
+    BenfuwanRevisionReview.toolbar('<button id="order-design-save" disabled>儲存草稿</button><button id="order-design-review" disabled>版本紀錄</button>',
+      '<span id="order-design-status" role="status">正在驗證原始設計…</span>');
     document.getElementById('order-design-save').onclick=()=>save();
     document.getElementById('order-design-review').onclick=compare;
     try{
@@ -128,7 +127,7 @@
         if(historyStack[historyIndex]!==previous)changed();
         return result;
       };
-      document.getElementById('order-design-status').textContent=`訂單 ${orderId} · 正在編輯 V${work.version} 的獨立副本，尚未儲存${d.remakeNotice?' · '+d.remakeNotice:''}`;
+      document.getElementById('order-design-status').textContent=`正在編輯 V${work.version}${d.remakeNotice?' · '+d.remakeNotice:''}`;
       const previewSave=document.querySelector('.preview-buttons .primary');if(previewSave)previewSave.textContent='儲存修改（不送印）';
     }catch(error){
       console.error('Order design initialization failed',error);
@@ -136,8 +135,6 @@
       document.body.replaceChildren();const msg=document.createElement('p');msg.style.cssText='padding:24px;white-space:pre-wrap';msg.textContent='無法重新編輯此訂單\n'+error.message;
       const back=document.createElement('a');back.href='/admin';back.textContent='返回後台';document.body.append(msg,back);
       const pixel=document.createElement('a');pixel.href=location.pathname+'?pixel=1';pixel.textContent='以原始生產圖進行修改（保留排版）';pixel.style.cssText='display:block;padding:16px';document.body.append(pixel);
-      const remake=document.createElement('button');remake.textContent='建立獨立重製草稿（不恢復舊圖層）';
-      remake.onclick=async()=>{if(!confirm('將以目前商品設定建立空白 V2 草稿，不載入舊圖、不改原訂單、不送印。確定重新製作？'))return;remake.disabled=true;try{await api('/remake',{confirm:'new-design-current-profile'});location.reload();}catch(e){msg.textContent=e.message;remake.disabled=false;}};document.body.append(remake);
     }
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();

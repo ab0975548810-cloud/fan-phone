@@ -81,13 +81,19 @@ class Store:
         with self.connection() as db:
             return [json.loads(row[0]) for row in db.execute('SELECT value FROM orders')]
 
+    def has_remakes(self, order_id):
+        if self.app.USE_SUPABASE:
+            return bool(self.app.SUPABASE.table('orders').select('id').eq('remake_source_id',order_id).limit(1).execute().data)
+        return any(row.get('remake_source_id') == order_id for row in self.local_orders())
+
     def orders_between(self, start, end):
         if not self.app.USE_SUPABASE:
-            return [r for r in self.local_orders() if start <= int(r.get('created_at_unix') or 0) < end]
+            return [r for r in self.local_orders() if not r.get('remake_source_id') and start <= int(r.get('created_at_unix') or 0) < end]
         rows, offset = [], 0
         while True:
             batch = (self.app.SUPABASE.table('orders')
                      .select('id,style_id,style_name,total,quantity,status,created_at_unix')
+                     .is_('remake_source_id', 'null')
                      .gte('created_at_unix', start).lt('created_at_unix', end)
                      .order('id').range(offset, offset + 499).execute().data or [])
             rows.extend(batch)

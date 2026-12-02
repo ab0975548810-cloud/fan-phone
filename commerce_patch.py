@@ -348,6 +348,8 @@ class Commerce:
     def action(self, order_id, action, target, key=''):
         signature = [order_id, action, target]
         cleanup = self.store.order(order_id) if action == 'delete' else None
+        if cleanup and (cleanup.get('remake_source_id') or self.store.has_remakes(order_id)):
+            raise CommerceError('REMAKE_HISTORY_REQUIRED', '重製訂單及其來源訂單須保留，請使用作廢')
         cleanup_record = None
         if action == 'delete' and hasattr(self.app, 'print_center'):
             active = self.app.print_center.store.active_job(order_id)

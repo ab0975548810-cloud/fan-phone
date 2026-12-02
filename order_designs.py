@@ -3,12 +3,13 @@ import copy
 import hashlib
 import io
 import json
+import os
 import re
 import uuid
 from datetime import datetime, timezone
 from functools import wraps
 
-from flask import request, session, send_file
+from flask import redirect, request, session, send_file
 from itsdangerous import URLSafeTimedSerializer, BadSignature
 
 from editable_stickers import FONTS, ROOT, nodes, validate, image_bytes, store_generated
@@ -273,6 +274,22 @@ def install(app):
     @app.app.route('/admin/order-design/<order_id>')
     @admin
     def page(order_id):
+        if request.args.get('pixel') != '1':
+            if not re.fullmatch(r'[A-Za-z0-9-]{1,100}',order_id):
+                raise ValueError('訂單識別無效')
+            order=app.commerce.store.order(order_id)
+            if not order:
+                return app.no_cache_json({'status':'error','msg':'訂單不存在'},404)
+            versions=store.rows(order_id)
+            if versions and versions[-1]['document'].get('mode')=='pixel-v1':
+                return redirect(request.path+'?pixel=1')
+            if not versions and order.get('print_path'):
+                try:check_restore(order.get('design_json'))
+                except ValueError:
+                    from legacy_order_designs import classify
+                    category,_=classify(order)
+                    if category!='needs_evidence' or not os.environ.get('ORDER_DESIGN_HISTORY_DIR'):
+                        return redirect(request.path+'?pixel=1')
         response=app.send_from_directory(str(ROOT),'index.html')
         response.headers['Cache-Control']='no-store'
         return response

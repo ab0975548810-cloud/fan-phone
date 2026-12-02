@@ -92,6 +92,70 @@ class PixelTests(unittest.TestCase):
         self.assertEqual(result.size,(72,144));self.assertAlmostEqual(result.info['dpi'][0],720,delta=.1)
         with self.assertRaises(ValueError):compose(self.raw,picture((71,144)),encode(erase))
 
+    def test_remake_chain_keeps_commerce_and_is_idempotent(self):
+        receive='/api/Device/receiveTask'
+        saved=self.save(self.open())
+        payload={key:saved[key] for key in ('version','hash')}
+        finish=f'/api/admin/order-design/{self.order}/revision/finish'
+        with mock.patch.dict(os.environ,{'ORDER_REMAKE_ENABLED':'true'}):
+            self.fx.fake.responses[receive]={'code':0,'data':{'taskid':'remake-b','status':0}}
+            result=self.client.post(finish,headers=HEAD,json=payload)
+            self.assertEqual(result.status_code,200,result.json)
+            child=result.json['orderId'];self.assertTrue(child.startswith('MK-'))
+            self.assertEqual(self.client.post(finish,headers=HEAD,json=payload).json,result.json)
+            order=app.commerce.store.order(child)
+            self.assertEqual((order['remake_source_id'],order['total'],order['unit_price']),(self.order,0,0))
+            self.assertEqual(order['customer_name'],self.original['customer_name'])
+            self.assertEqual(self.client.get('/api/admin/print/recent-revision-order').json['order_id'],child)
+            private=f'/api/admin/order_file/{child}/print'
+            self.assertEqual(app.app.test_client().get(private).status_code,401)
+            self.assertEqual(sha(self.client.get(private).data),saved['design']['outputSha'])
+            self.url=f'/api/admin/order-design/{child}/pixel'
+            next_saved=self.save(self.open())
+            self.fx.fake.responses[receive]={'code':0,'data':{'taskid':'remake-c','status':0}}
+            result=self.client.post(f'/api/admin/order-design/{child}/revision/finish',headers=HEAD,
+                                    json={key:next_saved[key] for key in ('version','hash')})
+            self.assertEqual(result.status_code,200,result.json)
+            grandchild=result.json['orderId']
+            self.assertNotEqual(grandchild,child)
+            self.assertEqual(app.commerce.store.order(grandchild)['remake_source_id'],child)
+            self.assertEqual(len(app.commerce.store.orders_between(0,9999999999)),1)
+        self.assertEqual([path for path,_ in self.fx.fake.calls],[receive,receive])
+        self.assertEqual(len({payload['order_id'] for _,payload in self.fx.fake.calls}),2)
+        self.assertEqual(app.commerce.store.order(self.order),self.original)
+        self.assertEqual(app.commerce.read(),self.finance)
+        self.assertEqual(app.print_center.store.job(self.source['id']),self.source)
+
+    def test_remake_vendor_timeout_keeps_child_and_only_reconciles(self):
+        receive='/api/Device/receiveTask'
+        lookup='/api/Device/getAllTasks'
+        saved=self.save(self.open());payload={key:saved[key] for key in ('version','hash')}
+        finish=f'/api/admin/order-design/{self.order}/revision/finish'
+        with mock.patch.dict(os.environ,{'ORDER_REMAKE_ENABLED':'true'}):
+            self.fx.fake.timeout_paths.add(receive)
+            first=self.client.post(finish,headers=HEAD,json=payload)
+            self.assertEqual(first.json['code'],'RECONCILE_REQUIRED',first.json)
+            child=first.json['orderId']
+            self.assertEqual(app.commerce.store.order(child)['remake_source_id'],self.order)
+            self.assertEqual(app.print_center.store.jobs_for_order(child)[0]['state'],'UNKNOWN')
+            self.fx.fake.responses[lookup]={'code':0,'data':{'list':[]}}
+            self.assertEqual(self.client.post(finish,headers=HEAD,json=payload).json['orderId'],child)
+            external=self.fx.fake.calls[0][1]['order_id']
+            self.fx.fake.responses[lookup]={'code':0,'data':{'list':[{'order_id':external,'taskid':'located-remake','status':0}]}}
+            accepted=self.client.post(finish,headers=HEAD,json=payload)
+            self.assertEqual(accepted.json['vendorTaskId'],'located-remake')
+            self.assertEqual(accepted.json['orderId'],child)
+            self.assertEqual(self.client.post(finish,headers=HEAD,json=payload).json,accepted.json)
+        self.assertEqual([path for path,_ in self.fx.fake.calls],[receive,lookup,lookup])
+        self.assertEqual(app.commerce.read(),self.finance)
+
+    def test_background_does_not_extend_original_alpha(self):
+        transparent=encode(Image.new('RGBA',(72,144)))
+        output,_=compose(self.raw,transparent,transparent,backdrop=('#ff0000',1))
+        result=Image.open(io.BytesIO(output))
+        self.assertEqual(result.getpixel((0,0)),(15,25,35,0))
+        self.assertEqual(result.getpixel((20,20)),(255,0,0,255))
+
     def test_16_bit_color_is_not_silently_reduced(self):
         import struct,zlib
         def chunk(name,value):return struct.pack('>I',len(value))+name+value+struct.pack('>I',zlib.crc32(name+value))

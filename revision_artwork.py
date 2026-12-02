@@ -45,7 +45,9 @@ def prepare(app, order_id, original, candidate):
     unavailable = {'mode': 'layered-v1', 'profile': None}
     try:
         jobs = app.print_center.store.jobs_for_order(order_id)
-        if not any(j.get('profile_complete') and not j.get('manual_independent') for j in jobs):
+        is_remake = order_id.startswith('MK-') and bool((app.commerce.store.order(order_id) or {}).get('remake_source_id'))
+        if not any(j.get('profile_complete') and (not j.get('manual_independent') or
+                   (is_remake and j.get('attempt_no') == 1)) for j in jobs):
             return {**unavailable, 'reason': '缺少原始列印任務定位證據；草稿已保存，禁止送印'}
         check_restore(original)
         protect_layers(original, candidate)

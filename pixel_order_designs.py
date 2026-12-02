@@ -10,7 +10,7 @@ import re
 import uuid
 import threading
 from datetime import datetime, timedelta, timezone
-from PIL import Image, ImageChops, ImageCms, PngImagePlugin
+from PIL import Image, ImageChops, ImageCms, ImageColor, PngImagePlugin
 import struct
 from flask import request, send_file
 from pixel_extraction import select_component, select_rectangle, select_polygon, preview as lightweight_preview
@@ -45,9 +45,9 @@ def decode(value):
     return base64.b64decode(value.split(',',1)[1],validate=True)
 
 
-def compose(raw, overlay_raw, erase_raw, allow_draft_expansion=False):
+def compose(raw, overlay_raw, erase_raw, allow_draft_expansion=False, backdrop=None):
     if not _PIXEL_SLOT.acquire(timeout=5):raise ValueError('像素驗證忙碌，請稍後重試；原圖未變更')
-    try:return _compose(raw,overlay_raw,erase_raw,allow_draft_expansion)
+    try:return _compose(raw,overlay_raw,erase_raw,allow_draft_expansion,backdrop)
     finally:_PIXEL_SLOT.release()
 
 
@@ -82,7 +82,7 @@ def tiled_layer(files, name, size):
     return layer
 
 
-def _compose(raw, overlay_raw, erase_raw, allow_draft_expansion=False):
+def _compose(raw, overlay_raw, erase_raw, allow_draft_expansion=False, backdrop=None):
     base = png(raw, dpi=True)
     overlay = tiled_layer(overlay_raw, 'overlay', base.size)
     erase = tiled_layer(erase_raw, 'erase', base.size)
@@ -103,6 +103,12 @@ def _compose(raw, overlay_raw, erase_raw, allow_draft_expansion=False):
     # Erase original pixels *before* applying the moved overlay. Otherwise a
     # relocated object crossing its old bounds was erased again on export.
     reduced=base.copy()
+    if backdrop:
+        color, opacity=backdrop
+        paint=Image.new('RGBA',base.size,ImageColor.getrgb(color))
+        paint.putalpha(alpha)
+        reduced=Image.blend(base,paint,opacity)
+        touched=ImageChops.lighter(touched,allowed)
     reduced.putalpha(ImageChops.subtract(alpha,erased))
     merged=Image.alpha_composite(reduced,overlay)
     output=Image.composite(merged,base,touched)
@@ -114,6 +120,19 @@ def _compose(raw, overlay_raw, erase_raw, allow_draft_expansion=False):
     if 'srgb' in base.info:meta.add(b'sRGB',bytes([base.info['srgb']]))
     out=io.BytesIO();output.save(out,'PNG',dpi=(720,720),icc_profile=base.info.get('icc_profile'),pnginfo=meta)
     return out.getvalue(),{'bounds':touched.getbbox(),'changedPixels':sum(touched.histogram()[1:]),'unchangedRGBA':True,'alphaExpansion':bool(escaped and allow_draft_expansion)}
+
+
+def background_selection(objects):
+    layers=[obj for obj in objects if 'pixelBackdrop' in obj]
+    if not layers:
+        return None
+    layer=layers[0]
+    data=layer['pixelBackdrop']
+    if (len(layers)!=1 or layer.get('type')!='rect' or layer.get('visible') is not False
+            or not isinstance(data,dict) or not re.fullmatch(r'#[0-9a-fA-F]{6}',str(data.get('color','')))
+            or type(data.get('opacity')) not in (int,float) or not 0<=data['opacity']<=1):
+        raise ValueError('背景設定無效')
+    return data['color'], data['opacity']
 
 
 def historical_profile(app, order, raw, size):
@@ -194,6 +213,12 @@ def install(app, store, admin, actor, signer):
         for key in ('basePath','outputPath'):
             d[key]=asset_url(order_id,r['version'],key)
         d['previewPath']=asset_url(order_id,r['version'],'preview')
+        from order_cutline import proof
+        order=app.commerce.store.order(order_id) or {}
+        d['modelName']=order.get('model_name')
+        d['styleName']=order.get('style_name')
+        if proof(app,order_id,r['document']):
+            d['cutlinePath']=asset_url(order_id,r['version'],'cutline')
         token=signer.dumps({'pixel':True,'order':order_id,'version':r['version'],'hash':r['content_hash'],'actor':actor(),'id':uuid.uuid4().hex})
         return app.no_cache_json({'status':'success','design':d,'version':r['version'],'hash':r['content_hash'],'work':token})
 
@@ -244,6 +269,11 @@ def install(app, store, admin, actor, signer):
             raw=read(app,d['basePath'])
             if sha(raw)!=d['baseSha']:raise ValueError('原生產圖片雜湊不符')
             raw=lightweight_preview(raw)
+        elif name=='cutline':
+            from order_cutline import aligned_overlay, proof
+            paths=proof(app,order_id,d)
+            if not paths:raise ValueError('缺少可核對的原始刀圖')
+            raw=aligned_overlay(app,paths,d['size'])
         else:
             if name not in paths:raise ValueError('素材不存在')
             raw=read(app,paths[name])
@@ -270,9 +300,9 @@ def install(app, store, admin, actor, signer):
         else:
             overlay, erase = decode(data.get('overlay')), decode(data.get('erase'))
             objects = copy.deepcopy(data.get('objects'))
-        output,proof=compose(raw,overlay,erase,allow_draft_expansion=True)
-        if not proof['bounds']:raise ValueError('沒有可保存的修補內容')
         validate({'render_contract_version':'editable-text-v1','orderDesignVersion':1,'logicalCanvas':dict(zip(('width','height'),[n/base['factor'] for n in base['size']])),'objects':objects})
+        output,proof=compose(raw,overlay,erase,allow_draft_expansion=True,backdrop=background_selection(objects))
+        if not proof['bounds'] and base['outputSha']==base['baseSha']:raise ValueError('沒有可保存的修補內容')
         archived = {
             asset_url(order_id, version['version'], sha(o['src'].encode())): o['src']
             for version in rows(order_id) if version['document'].get('mode') == 'pixel-v1'
@@ -364,6 +394,9 @@ def install(app, store, admin, actor, signer):
     @admin
     def confirm(order_id):
         data=request.get_json() or {};r=print_version(order_id,data)
+        from remanufacture_orders import enabled, identity
+        if enabled() or app.commerce.store.order(identity(order_id,r['version'],r['content_hash'])):
+            raise ValueError('請從編輯器按「完成」建立或查核重製訂單')
         if data.get('confirm')!='compared-v1-v2':raise ValueError('請先比較 V1／V2 並人工確認')
         reason=str(data.get('reason') or '').strip();cost=data.get('costCents')
         if not reason or len(reason)>500 or type(cost)!=int or not 0<=cost<=100000000:raise ValueError('請填寫重印原因及有效成本')
@@ -377,6 +410,9 @@ def install(app, store, admin, actor, signer):
     @admin
     def send(order_id):
         data=request.get_json() or {};r=print_version(order_id,data)
+        from remanufacture_orders import enabled, identity
+        if enabled() or app.commerce.store.order(identity(order_id,r['version'],r['content_hash'])):
+            raise ValueError('請從編輯器按「完成」建立或查核重製訂單')
         key=revision_request_key(order_id,r)
         record=app.print_center.store.request(key)
         if not record or record['request_hash']!=r['content_hash']:raise ValueError('此版本尚未人工確認')
@@ -391,22 +427,41 @@ def install(app, store, admin, actor, signer):
     def finish_revision(order_id):
         from pixel_print_store import authorize
         from print_center import PrintError
+        from remanufacture_orders import create, enabled, identity
 
         data = request.get_json() or {}
         if not isinstance(data, dict) or type(data.get('version')) is not int or not isinstance(data.get('hash'), str):
             raise ValueError('缺少已儲存的設計版本')
-        revision = print_version(order_id, data)
-        key = revision_request_key(order_id, revision)
-        result = authorize(app, order_id, revision, actor(), '由訂單編輯器完成並送交銳印', 0)
-        if not result.get('ok'):
+        remake = enabled()
+        candidate_id = identity(order_id, data['version'], data['hash'])
+        child_id = candidate_id if remake else None
+        # Once created, a lost response or a vendor timeout resumes the
+        # immutable child even if someone has since saved another parent draft.
+        child = app.commerce.store.order(candidate_id)
+        if child and not remake:
+            raise ValueError('此版本已有重製訂單，請查看訂單後台的派送紀錄')
+        if child and child.get('remake_source_id') == order_id and child.get('remake_source_hash') == data['hash']:
+            jobs = app.print_center.store.jobs_for_order(child_id)
+            job = next((row for row in jobs if row['attempt_no'] == 1), None)
+        else:
+            revision = print_version(order_id, data)
+            if remake:
+                job = create(app, order_id, revision, actor())
+            else:
+                job = authorize(app, order_id, revision, actor(), '由訂單編輯器完成並送交銳印', 0).get('job')
+        if not job:
             return app.no_cache_json({'status':'error','code':'REVISION_PRINT_BLOCKED',
-                'msg':'訂單已有處理中或待查核的列印任務，請先確認列印中心狀態'}, 409)
+                'msg':'此版本已送印、已變更，或缺少可核對的列印資料，請查看版本與送印紀錄'}, 409)
+        key = child_id or revision_request_key(order_id, revision)
         try:
-            job = submit_revision(app.print_center, result['job'], key)
+            job = submit_revision(app.print_center, job, key)
         except PrintError as exc:
             message = str(exc)
+            if child_id:
+                message = f'重製訂單 {child_id} 已保存。{message}'
             if exc.code == 'RECONCILE_REQUIRED':
                 message += '。請再按「完成」查核原任務'
-            return app.no_cache_json({'status':'error','msg':message,'code':exc.code}, exc.status)
-        return app.no_cache_json({'status':'success','version':revision['version'],'jobId':job['id'],
+            return app.no_cache_json({'status':'error','msg':message,'code':exc.code,'orderId':child_id}, exc.status)
+        return app.no_cache_json({'status':'success','version':data['version'],'jobId':job['id'],
+            **({'orderId':child_id} if child_id else {}),
             'state':job['state'],'vendorTaskId':str(job['vendor_taskid'])})

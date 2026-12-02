@@ -10,7 +10,7 @@
   let work,busy=false,dirty=false,generation=0,checkpointQueued=false,durableGeneration=-1;
   let checkpointWrite=Promise.resolve(), recoveryReady=false, recoveryUnavailable=false;
   const localImages=new Map();
-  const props=()=>CUSTOM_PROPS.concat(['pixelErase','pixelExtractionMask','pixelExtractionBounds','pixelExtractionMaskKey']);
+  const props=()=>CUSTOM_PROPS.concat(['pixelErase','pixelExtractionMask','pixelExtractionBounds','pixelExtractionMaskKey','pixelBackdrop']);
   const emit=(name,details={})=>window.dispatchEvent(new CustomEvent('pixel-editor-diagnostic',{detail:{name,...details}}));
   const reportRecovery=()=>{
     const el=document.getElementById('pixel-recovery');
@@ -80,13 +80,17 @@
   function updateSelectionMode(){
     canvas.skipTargetFind=Boolean(selecting||manualSelecting||contour);
     if(canvas.skipTargetFind)canvas.discardActiveObject();
+    document.getElementById('pixel-extract').setAttribute('aria-pressed',String(selecting));
+    document.getElementById('pixel-rectangle').setAttribute('aria-pressed',String(manualSelecting));
+    document.getElementById('pixel-contour').setAttribute('aria-pressed',String(Boolean(contour)));
     canvas.requestRenderAll();
   }
   function rebuildBackground(){
     if(!originalPreview||!canvas)return;
     const masks=canvas.getObjects().filter(obj=>obj.pixelExtractionMask&&obj.type==='image');
+    const backdrop=canvas.getObjects().find(obj=>obj.pixelBackdrop)?.pixelBackdrop;
     const w=canvas.getWidth(),h=canvas.getHeight();
-    if(!masks.length){
+    if(!masks.length&&!backdrop){
       canvas.setBackgroundImage(originalBackground,()=>canvas.requestRenderAll());
       return;
     }
@@ -102,6 +106,10 @@
     context.setTransform(previewBitmap.width/w,0,0,previewBitmap.height/h,0,0);
     context.clearRect(0,0,w,h);
     context.drawImage(originalPreview,0,0,w,h);
+    if(backdrop){
+      context.globalCompositeOperation='source-atop';context.globalAlpha=backdrop.opacity;
+      context.fillStyle=backdrop.color;context.fillRect(0,0,w,h);context.globalAlpha=1;
+    }
     context.globalCompositeOperation='destination-out';
     for(const obj of masks){
       const source=obj.getElement();
@@ -109,6 +117,17 @@
     }
     context.globalCompositeOperation='source-over';
     canvas.setBackgroundImage(previewBackground,()=>canvas.requestRenderAll());
+  }
+  function applyBackground(color,opacity){
+    ctx.backgroundColor=color;ctx.backgroundOpacity=opacity;
+    const existing=canvas.getObjects().find(obj=>obj.pixelBackdrop);
+    if(color==='transparent'&&existing)canvas.remove(existing);
+    if(/^#[0-9a-f]{6}$/i.test(color)){
+      const config={color,opacity};
+      if(existing)existing.pixelBackdrop=config;
+      else canvas.add(new fabric.Rect({width:1,height:1,role:'guide',visible:false,selectable:false,evented:false,pixelBackdrop:config}));
+    }
+    rebuildBackground();recordHistory();
   }
   async function extractionImage(source){
     const prefix='data:image/png;base64,', parts=[];
@@ -271,12 +290,11 @@
     catch(e){status(e.message);}
   }
   async function boot(){
+    showPage('page-editor');
     const finish=document.querySelector('#page-editor .done');finish.disabled=true;
     finish.onclick=()=>save(true);
-    const style=document.createElement('style');style.textContent='#pixel-tools{padding:8px;background:#fff3db;font-size:12px;flex:0 0 auto;max-height:34vh;overflow:auto}#pixel-tools button,#pixel-compare button{min-height:44px;margin:4px;max-width:100%}#pixel-compare{max-width:95vw;max-height:90vh;overflow:auto}#pixel-compare input{font-size:16px;min-height:44px;max-width:100%}.pixel-pair{display:flex;gap:8px}.pixel-pair a{width:50%;min-width:0;text-align:center}.pixel-pair img{display:block;width:100%;height:45vh;object-fit:contain;background:repeating-conic-gradient(#ddd 0% 25%,#fff 0% 50%) 0/12px 12px}';document.head.append(style);
-    const tools=document.createElement('div');tools.id='pixel-tools';tools.innerHTML='<strong>原生產圖像素修補</strong><p>點選獨立圖案，或沿相連素材的邊緣圈選，再拖曳調整位置。</p><p id="pixel-status" role="status">正在讀取原生產圖…</p><p id="pixel-recovery" aria-live="polite"></p>';
-    document.querySelector('#page-editor > .top').after(tools);
-    style.textContent+='#page-editor #canvas-shell{border-radius:0!important}#page-editor #safe-guide,#page-editor #phone-mask{display:none!important}';
+    const style=document.createElement('style');style.textContent='#page-editor #canvas-shell{border-radius:0!important}#page-editor #safe-guide{display:none!important}';document.head.append(style);
+    const tools=BenfuwanRevisionReview.toolbar('', '<span id="pixel-status" role="status">正在讀取原生產圖…</span> <span id="pixel-recovery" aria-live="polite"></span>');
     tools.append(button('儲存草稿','pixel-save',()=>save()),button('版本紀錄','pixel-review',compare));
     tools.append(button('點選原圖素材（提取成圖層）','pixel-extract',()=>{if(!work||busy)return;contour=null;manualSelecting=false;firstCorner=null;selecting=!selecting;updateSelectionMode();status(selecting?'請點一下原始圖案。再次按此鍵取消。':'已取消原圖選取。');}));
     tools.append(button('手動框選素材（點兩個角落）','pixel-rectangle',()=>{if(!work||busy)return;contour=null;manualSelecting=!manualSelecting;selecting=false;firstCorner=null;updateSelectionMode();status(manualSelecting?'請依序點選圖案範圍的左上、右下兩角；可能會切到相鄰圖案，需人工檢查。':'已取消手動框選。');}));
@@ -293,19 +311,28 @@
     }));
     tools.append(button('新增局部遮蓋','pixel-cover',()=>{canvas.add(new fabric.Rect({left:10,top:10,width:40,height:40,fill:'#ffffff'}));mark();}));
     tools.append(button('新增擦除區（可移動／縮放）','pixel-erase',()=>{const rect=new fabric.Rect({left:10,top:10,width:40,height:40,fill:'#ff00ff',opacity:1,pixelErase:true});canvas.add(rect);canvas.setActiveObject(rect);mark();}));
-    tools.append(button('返回後台','pixel-back',async()=>{
+    const back=document.querySelector('#page-editor > .top .back');
+    back.id='pixel-back';back.setAttribute('aria-label','返回後台');
+    back.onclick=async()=>{
       if(busy||restoringHistory)return;
       clearTimeout(historyTimer);recordHistory();
       await Promise.resolve();await checkpointWrite;
       if(recoveryUnavailable&&dirty&&!confirm('本機草稿尚未備妥，確定離開？'))return;
       location.href='/admin';
-    }));
+    };
     try{
       work=await api('/open');await loadAll();const d=work.design;
-      ctx={...ctx,modelId:'pixel-original',styleId:'pixel-original',modelName:'原生產 PNG',styleName:'像素修補',printW:d.size[0]/d.factor/3,printH:d.size[1]/d.factor/3,maskUrl:'',printLineUrl:'',backgroundColor:'transparent',backgroundOpacity:0};
+      ctx={...ctx,modelId:'pixel-original',styleId:'pixel-original',modelName:d.modelName||'原生產 PNG',styleName:d.styleName||'像素修補',printW:d.size[0]/d.factor/3,printH:d.size[1]/d.factor/3,maskUrl:'',printLineUrl:'',backgroundColor:'transparent',backgroundOpacity:0};
       document.getElementById('editor-model').textContent=ctx.modelName;document.getElementById('editor-style').textContent=ctx.styleName;
       editorURL.hash='editor';history.replaceState({page:'page-editor'},'',editorURL);showPage('page-editor');initCanvas();editorHasSession=true;
       canvas.setDimensions({width:d.size[0]/d.factor,height:d.size[1]/d.factor});canvas.backgroundColor='transparent';canvas.clipPath=null;
+      const cutline=document.getElementById('phone-mask');
+      let guideMissing=!d.cutlinePath;
+      if(d.cutlinePath){
+        cutline.src=d.cutlinePath;cutline.style.display='block';cutline.alt='原訂單刀圖';
+        try{await cutline.decode();}
+        catch(_){guideMissing=true;cutline.removeAttribute('src');cutline.style.display='none';}
+      }
       baseClip=new fabric.Rect({left:0,top:0,width:d.size[0]/d.factor,height:d.size[1]/d.factor,absolutePositioned:true});
       // BackgroundImage is outside the selectable object list and all layer controls.
       await new Promise((ok,no)=>fabric.Image.fromURL(d.previewPath||d.basePath,im=>{if(!im)return no(Error('V1 預覽圖載入失敗'));originalPreview=im.getElement();im.set({scaleX:canvas.getWidth()/im.width,scaleY:canvas.getHeight()/im.height,selectable:false,evented:false});originalBackground=im;im.objectCaching=false;canvas.setBackgroundImage(im,ok);},{crossOrigin:'anonymous'}));
@@ -313,7 +340,13 @@
       let recovered=false;
       try{recovered=await restoreDraft(work);}
       catch(e){recoveryUnavailable=true;reportRecovery();emit('checkpoint-error',{cause:e.name});}
-      for(const name of ['applyTemplate','applyTemplateById','setBackgroundColor'])if(typeof window[name]==='function')window[name]=()=>toast('像素修補不套用模板或整張背景，請新增局部遮蓋');
+      for(const name of ['applyTemplate','applyTemplateById'])if(typeof window[name]==='function')window[name]=()=>toast('像素修補不套用模板');
+      window.setCanvasBackground=color=>{applyBackground(color,color==='transparent'?0:ctx.backgroundOpacity||1);openBackgroundSheet();};
+      window.changeBackgroundOpacity=value=>{
+        const opacity=Math.max(0,Math.min(1,Number(value)/100));
+        document.getElementById('bg-opacity-label').textContent=value+'%';
+        applyBackground(ctx.backgroundColor,opacity);
+      };
       window.openPreview=compare;window.confirmDesignToCart=()=>save();
       const rehydrate=window.rehydrateCanvas;
       window.rehydrateCanvas=function(){
@@ -322,6 +355,8 @@
           if(obj.pixelExtractionMask)obj.set({visible:false,selectable:false,evented:false});
           obj.objectCaching=false;
         }
+        const backdrop=canvas.getObjects().find(obj=>obj.pixelBackdrop)?.pixelBackdrop;
+        ctx.backgroundColor=backdrop?.color||'transparent';ctx.backgroundOpacity=backdrop?.opacity||0;
         rebuildBackground();
         mark();
         return result;
@@ -338,7 +373,7 @@
           pruneImages();
         }
       };
-      for(const field of ['pixelErase','pixelExtractionMask','pixelExtractionBounds','pixelExtractionMaskKey'])if(!CUSTOM_PROPS.includes(field))CUSTOM_PROPS.push(field);
+      for(const field of ['pixelErase','pixelExtractionMask','pixelExtractionBounds','pixelExtractionMaskKey','pixelBackdrop'])if(!CUSTOM_PROPS.includes(field))CUSTOM_PROPS.push(field);
       historyStack=[];historyIndex=-1;
       window.rehydrateCanvas();dirty=recovered;recordHistory(true);recoveryReady=true;
       finish.disabled=false;
@@ -386,7 +421,7 @@
         ctx.beginPath();contour.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y));ctx.closePath();ctx.stroke();
         for(const [x,y] of contour)ctx.fillRect(x-2,y-2,4,4);ctx.restore();
       });
-      window.BenfuwanEditorAccess?.fitCanvas?.();canvas.renderAll();status('正在編輯 V'+work.version+'；已使用輕量預覽。原始 720 DPI 保留，提取後可單獨移動。若移入 V1 完全透明區，可保存與比較，但無法送印。'+(recovered?' 已復原此裝置的未儲存草稿。':''));
+      window.BenfuwanEditorAccess?.fitCanvas?.();canvas.renderAll();status('正在編輯 V'+work.version+(guideMissing?' · 此訂單缺少可讀取的原始刀圖':'')+(recovered?' · 已復原此裝置的未儲存草稿。':''));
     }catch(e){navigate('page-editor');status(e.message);document.getElementById('pixel-save').disabled=true;}
   }
   window.addEventListener('pagehide',event=>{

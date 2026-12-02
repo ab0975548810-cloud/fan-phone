@@ -25,6 +25,7 @@ with psycopg.connect(os.environ['TEST_POSTGRES_DSN']) as db:
             'public.claim_manual_reprint_send_if_safe(uuid,text,timestamptz,text)',
             'public.claim_print_handoffs(integer,integer)',
             'public.finish_print_handoff(uuid,uuid,text,uuid,text,integer)',
+            'public.create_remanufacture_order(text,integer,text,text,text,jsonb,text)',
         ):
             assert not db.execute(
                 'SELECT has_function_privilege(%s, %s, \'EXECUTE\')', (role, signature)
@@ -43,6 +44,7 @@ with psycopg.connect(os.environ['TEST_POSTGRES_DSN']) as db:
         'public.claim_manual_reprint_send_if_safe(uuid,text,timestamptz,text)',
         'public.claim_print_handoffs(integer,integer)',
         'public.finish_print_handoff(uuid,uuid,text,uuid,text,integer)',
+        'public.create_remanufacture_order(text,integer,text,text,text,jsonb,text)',
     ):
         assert db.execute(
             'SELECT has_function_privilege(\'service_role\', %s, \'EXECUTE\')', (signature,)

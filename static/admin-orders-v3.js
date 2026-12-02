@@ -99,6 +99,7 @@
     document.getElementById('bf-order-manager').addEventListener('click',ev=>{
       const btn=ev.target.closest('[data-order-action]');if(!btn)return;
       if(btn.dataset.orderAction==='print')return window.BenfuwanPrintCenter?.openOrder(btn.dataset.orderId);
+      if(btn.dataset.orderAction==='source-order')return window.BenfuwanOrdersV3.openOrder(btn.dataset.orderId);
       if(btn.dataset.orderAction==='print-resend'&&ev.detail>1)return;
       if(btn.dataset.orderAction.startsWith('print-'))return runPrintAction(btn.dataset.orderId,btn.dataset.orderAction);
       window.bfOrderAction(btn.dataset.orderId,btn.dataset.orderAction);
@@ -197,6 +198,7 @@
 
   function cardHtml(o){
     const total=Number(o.total||((o.price||0)*(o.quantity||1)))||0;
+    const remake=Boolean(o.remake_source_id);
     const current=o.status||'待處理',isVoid=current==='作廢';
     const summary=printSummaries.get(o.order_id);
     const job=summary?.job||null,printState=job?.state||'';
@@ -212,11 +214,12 @@
     return `<article class="bf-order-card${isVoid?' void':''}">
       <div>${previewUrl?preview:'<div class="bf-order-thumb empty">無預覽</div>'}</div>
       <div>
-        <div class="bf-order-id">${e(o.order_id)} <span class="bf-order-status ${statusClass(current)}">${e(current)}</span></div>
+        <div class="bf-order-id">${e(o.order_id)} ${remake?'<span class="bf-order-status making">重製訂單</span>':''} <span class="bf-order-status ${statusClass(current)}">${e(current)}</span></div>
         <div class="bf-order-time">${o._fmt?e(o._fmt.time):`成立 ${e(printTime(Number(o.time)*1000))}`}</div>
-        <div class="bf-order-meta"><b>${e(o.model||'')}</b>・${e(o.style||'')}<br>${e(o.customer_name||'')}｜${e(o.payment_method||'')}｜${Number(o.quantity||1)} 件<br><span class="bf-order-price">NT$ ${total.toLocaleString()}</span></div>
+        <div class="bf-order-meta"><b>${e(o.model||'')}</b>・${e(o.style||'')}<br>${e(o.customer_name||'')}｜${e(o.payment_method||'')}｜${Number(o.quantity||1)} 件<br>${remake?`來源訂單 ${e(o.remake_source_id)}`:`<span class="bf-order-price">NT$ ${total.toLocaleString()}</span>`}</div>
         <div class="bf-order-ready"><span class="bf-ready-badge ${o.has_mockup?'ok':'bad'}">${o.has_mockup?'✓ 預覽圖':'✕ 缺預覽圖'}</span><span class="bf-ready-badge ${o.has_print?'ok':'bad'}">${o.has_print?'✓ 高清生產圖':'✕ 缺生產圖'}</span></div>
         <div class="bf-order-printstate${(!summary||physical)?' warn':''}">${printLabel}</div>
+        ${remake&&job?.last_error?`<div class="bf-order-printstate warn">${e(job.last_error)}</div>`:''}
         ${revision||lastSent?`<div class="bf-order-revisions">
           ${revision?`<div>最近修改 · V${Number(revision.version)} · ${e(printTime(revision.saved_at))}${revision.production_url?'':' · 尚無生產圖'}</div>`:''}
           ${production?`<div><a href="${e(production.production_url)}" target="_blank" rel="noopener">最新生產圖 V${Number(production.version)}</a></div>`:''}
@@ -229,10 +232,10 @@
           <a href="/admin/order-design/${encodeURIComponent(o.order_id)}" target="_self">重新編輯設計</a>
           ${o.print_url?`<a href="${e(o.print_url)}" target="_blank" rel="noopener"><i class="fa-solid fa-file-arrow-down"></i> ${production?'原始生產圖':'生產圖'}</a>`:''}
           ${!isVoid&&o.has_print?`<button data-order-action="print" data-order-id="${e(o.order_id)}">前往列印中心</button>`:''}
-          ${printAction}
+          ${remake?`<button data-order-action="source-order" data-order-id="${e(o.remake_source_id)}">查看來源訂單</button>`:printAction}
           <div class="bf-print-message" role="status" aria-live="polite">${e(printMessage)}</div>
           ${isVoid?`<button data-order-action="restore" data-order-id="${e(o.order_id)}">恢復</button>`:`<button class="voidbtn" data-order-action="void" data-order-id="${e(o.order_id)}">作廢</button>`}
-          <button class="danger" data-order-action="delete" data-order-id="${e(o.order_id)}">刪除</button>
+          ${remake?'':`<button class="danger" data-order-action="delete" data-order-id="${e(o.order_id)}">刪除</button>`}
         </div>
       </div>
     </article>`;
@@ -483,7 +486,7 @@
     if(manager&&sent&&/^[A-Za-z0-9-]{1,100}$/.test(sent.orderId)&&Number.isInteger(sent.version)&&typeof sent.task==='string'&&sent.task){
       const notice=document.createElement('p');notice.id='bf-order-revision-sent';notice.className='bf-order-kpi';
       notice.setAttribute('role','status');
-      notice.textContent=`V${sent.version} 傳送成功 · 瑞印任務編號 ${sent.task}`;
+      notice.textContent=`${sent.remake?'重製訂單 '+sent.orderId:'V'+sent.version} 傳送成功 · 瑞印任務編號 ${sent.task}`;
       manager.prepend(notice);
       returnedOrderId=sent.orderId;
       if(!document.getElementById('view-orders')?.classList.contains('active')){

@@ -949,7 +949,7 @@ def admin_get_orders():
             return True
 
         if USE_SUPABASE:
-            fields = 'id,customer_name,payment_method,model_name,style_name,unit_price,quantity,total,status,print_path,mockup_path,created_at_unix'
+            fields = 'id,customer_name,payment_method,model_name,style_name,unit_price,quantity,total,status,print_path,mockup_path,created_at_unix,remake_source_id'
             query_builder = SUPABASE.table('orders').select(fields).lte('created_at_unix', before)
             if start is not None:
                 query_builder = query_builder.gte('created_at_unix', start)
@@ -987,6 +987,7 @@ def admin_get_orders():
                     'total': row.get('total'),
                     'payment_method': row.get('payment_method'),
                     'status': row.get('status'),
+                    'remake_source_id': row.get('remake_source_id'),
                     'time': row.get('created_at_unix'),
                     'has_print': bool(print_path),
                     'has_mockup': bool(mockup_path),
@@ -1003,13 +1004,14 @@ def admin_get_orders():
             has_more = len(page) > limit
             orders = []
             for row in page[:limit]:
+                remake = row.get('remake_source_id')
                 orders.append(dict(order_id=row['id'], customer_name=row.get('customer_name'),
                     model=row.get('model_name'), style=row.get('style_name'), price=row.get('unit_price'),
                     quantity=row.get('quantity'), total=row.get('total'), payment_method=row.get('payment_method'),
-                    status=row.get('status'), time=row.get('created_at_unix'),
+                    status=row.get('status'), time=row.get('created_at_unix'), remake_source_id=remake,
                     has_print=bool(row.get('print_path')), has_mockup=bool(row.get('mockup_path')),
-                    print_url='/orders/' + row['print_path'] if row.get('print_path') else '',
-                    mockup_url='/orders/' + row['mockup_path'] if row.get('mockup_path') else ''))
+                    print_url=(url_for('admin_order_file',order_id=row['id'],kind='print') if remake else '/orders/' + row['print_path']) if row.get('print_path') else '',
+                    mockup_url=(url_for('admin_order_file',order_id=row['id'],kind='preview') if remake else '/orders/' + row['mockup_path']) if row.get('mockup_path') else ''))
             return no_cache_json(dict(status='success', data=orders, limit=limit, offset=offset,
                                       before=before, has_more=has_more, next_offset=offset+len(orders)))
 
@@ -1044,6 +1046,19 @@ def admin_order_file(order_id, kind):
         return no_cache_json({'status':'error','msg':'圖片類型錯誤'}, 400)
 
     try:
+        if order_id.startswith('MK-'):
+            order = commerce.store.order(order_id)
+            if not order or not order.get('remake_source_id'):
+                return no_cache_json({'status':'error','msg':'找不到圖片'}, 404)
+            from design_sources import read
+            from pixel_extraction import preview as lightweight_preview
+            raw = read(sys.modules[__name__], order['print_path'])
+            if kind == 'preview':
+                raw = lightweight_preview(raw)
+            response = Response(raw, mimetype='image/png')
+            response.headers['Cache-Control'] = 'private, no-store'
+            response.headers['X-Content-Type-Options'] = 'nosniff'
+            return response
         if USE_SUPABASE:
             filename = 'preview.png' if kind == 'preview' else 'print.png'
             storage_path = f'orders/{order_id}/{filename}'
