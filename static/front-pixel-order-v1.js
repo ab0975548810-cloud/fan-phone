@@ -92,7 +92,7 @@
           {printW,printH},{width:frameW,height:frameH});
       }
       productClip=BenfuwanPrintMask.mountCroppedEditorFrame(canvas,mask,preview,
-        {left,top,width,height,editorWidth:geometry.width,editorHeight:geometry.height},
+        {left,top,width,height,editorWidth:geometry.width,editorHeight:geometry.height,productType:guide.productType},
         guide.source==='archive'?'原訂單商品預覽':'商品後台上傳的預覽');
       printGuideReady=guide.printReady;
       notice.textContent=reason||(work.design.proof?.alphaExpansion?'按完成會按原刀圖重新產生生產圖，並保留已儲存的草稿。':'');

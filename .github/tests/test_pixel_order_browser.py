@@ -72,6 +72,9 @@ def run():
                 assert page.locator('#phone-mask').evaluate("img=>img.naturalWidth>0&&getComputedStyle(img).pointerEvents==='none'")
                 assert page.locator('#print-area-guide').evaluate("img=>getComputedStyle(img).pointerEvents==='none'")
                 assert page.locator('#phone-mask').evaluate("img=>img.getBoundingClientRect().width>document.querySelector('#main-canvas').getBoundingClientRect().width")
+                if not archived:
+                    assert page.locator('#phone-mask').evaluate(
+                        "img=>Math.abs(img.getBoundingClientRect().width - (img.closest('.workspace').clientWidth-48))<1")
                 assert page.evaluate('canvas.getObjects().length')==0
                 assert page.evaluate('canvas.backgroundImage.selectable===false')
                 assert page.locator('#canvas-shell').evaluate("el=>getComputedStyle(el).borderRadius==='0px'")

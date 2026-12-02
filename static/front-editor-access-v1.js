@@ -46,11 +46,11 @@
       if(!(logicalW>0&&logicalH>0))return;
       const model=(shopData.models||[]).find(m=>String(m.id)===String(ctx.modelId));
       const film=window.BenfuwanModelProfile?.isFilm(model);
-      const padding=film?48:32;
+      const frame=canvas.__bfProductFrame;
+      const padding=film||frame?.productType==='camera_film'?48:32;
       const maxW=Math.max(1,workspace.clientWidth-padding),maxH=Math.max(1,workspace.clientHeight-padding);
       // Display-only fit: allow a physically small landscape film to grow to a usable size.
       // Both axes share one scale; Fabric's logical pixels and print dimensions are unchanged.
-      const frame=canvas.__bfProductFrame;
       const fullW=frame?.editorWidth||logicalW,fullH=frame?.editorHeight||logicalH;
       const ratio=Math.min(maxW/fullW,maxH/fullH);
       const displayW=fullW*(frame?.width||1)*ratio,displayH=fullH*(frame?.height||1)*ratio;
