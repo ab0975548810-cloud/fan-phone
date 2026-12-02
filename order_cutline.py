@@ -8,6 +8,7 @@ from PIL import Image, ImageChops, ImageFilter
 
 from design_sources import read
 from editable_stickers import image_bytes, public_image
+from catalog_products import product_type
 
 
 GEOMETRY = ('width_mm', 'height_mm', 'left_mm', 'top_mm', 'angle')
@@ -27,32 +28,33 @@ def geometry_matches(geometry, size, profile):
         return False
 
 
-def archived_paths(app, order, production):
+def archived_paths(app, order, production=None):
     design = order.get('design_json')
     if not isinstance(design, dict):
         return None
     spec = design.get('production') or {}
     context = design.get('editorContext') or {}
     mask, preview = spec.get('maskPath'), context.get('previewPath')
+    if design.get('modelId') != order.get('model_id') or design.get('styleId') != order.get('style_id'):
+        return None
     prefix = f'orders/{order["id"]}/sources/' if app.USE_SUPABASE else f'orders_{order["id"]}_sources_'
-    if (design.get('modelId') != order.get('model_id') or design.get('styleId') != order.get('style_id')
-            or not all(isinstance(path, str) and path.startswith(prefix) and '..' not in path and '\\' not in path
-                       for path in (mask, preview))):
+    if not all(isinstance(path, str) and path.startswith(prefix) and '..' not in path and '\\' not in path
+               for path in (mask, preview)):
         return None
     geometry = (spec.get('printW'), spec.get('printH'), context.get('printX'),
                 context.get('printY'), context.get('printAngle'))
-    if geometry_matches(geometry, production['size'], production.get('profile')):
+    if production is None or geometry_matches(geometry, production['size'], production.get('profile')):
         return mask, preview
 
 
 def display_png(image):
-    image.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
+    image.thumbnail((1560, 1560), Image.Resampling.LANCZOS)
     output = io.BytesIO()
     image.save(output, 'PNG')
     return 'data:image/png;base64,' + base64.b64encode(output.getvalue()).decode('ascii')
 
 
-def guide_assets(mask_raw, preview_raw, source, art_alpha=None):
+def product_images(mask_raw, preview_raw, art_alpha=None):
     image_bytes(mask_raw)
     image_bytes(preview_raw)
     with Image.open(io.BytesIO(mask_raw)) as mask, Image.open(io.BytesIO(preview_raw)) as preview:
@@ -69,13 +71,50 @@ def guide_assets(mask_raw, preview_raw, source, art_alpha=None):
         allowed = allowed.point(lambda n: 255 if n else 0).filter(ImageFilter.MaxFilter(5))
         if ImageChops.multiply(art_alpha, ImageChops.invert(allowed)).getbbox():
             raise ValueError('原圖透明範圍與商品刀圖不符')
-    left, top, right, bottom = crop
-    return {'source': source, 'preview': display_png(preview_pixels), 'mask': display_png(mask_pixels),
-            'crop': [left / alpha.width, top / alpha.height,
-                     (right - left) / alpha.width, (bottom - top) / alpha.height]}
+    return mask_pixels, preview_pixels, crop
 
 
-def product_guide(app, order_id, production):
+def guide_assets(mask_raw, preview_raw, source, art_alpha=None):
+    mask, preview, (left, top, right, bottom) = product_images(mask_raw, preview_raw, art_alpha)
+    return {'source': source, 'preview': display_png(preview), 'mask': display_png(mask),
+            'maskFrame': [mask.width, mask.height],
+            'crop': [left / mask.width, top / mask.height,
+                     (right - left) / mask.width, (bottom - top) / mask.height]}
+
+
+def catalog_archives(app, order, older):
+    """Same-SKU snapshots on each side of the original order date."""
+    created = order.get('created_at_unix')
+    if not created:
+        return []
+    if not app.USE_SUPABASE:
+        return sorted((row for row in app.commerce.store.local_orders()
+                       if row.get('model_id') == order['model_id'] and row.get('style_id') == order['style_id']
+                       and not row.get('remake_source_id') and row.get('created_at_unix')
+                       and (row['created_at_unix'] < created if older else row['created_at_unix'] > created)),
+                      key=lambda row:row['created_at_unix'], reverse=older)[:24]
+    query = (app.SUPABASE.table('orders').select('id,model_id,style_id,design_json,created_at_unix')
+             .eq('model_id', order['model_id']).eq('style_id', order['style_id']).is_('remake_source_id','null'))
+    if older:
+        query = query.lt('created_at_unix', created)
+    else:
+        query = query.gt('created_at_unix', created)
+    return query.order('created_at_unix', desc=older).limit(24).execute().data or []
+
+
+def corroborated_catalog(app, order, production, mask, preview):
+    for older in (True, False):
+        # Stop at the closest known snapshot. A changed historical snapshot
+        # cannot be ignored in favor of a more distant matching one.
+        neighbor = next((row for row in catalog_archives(app, order, older)
+                         if archived_paths(app, row)), None)
+        paths = archived_paths(app, neighbor, production) if neighbor else None
+        if not paths or read(app, paths[0]) != mask or read(app, paths[1]) != preview:
+            return False
+    return True
+
+
+def resolve_product(app, order_id, production, original_raw=None):
     from pixel_order_designs import historical_profile, png
     from print_center import _complete_model_style_profile
 
@@ -84,11 +123,19 @@ def product_guide(app, order_id, production):
         order = app.commerce.store.order(order['remake_source_id'])
     if not order:
         return None, '找不到原訂單的商品資料'
-    paths = archived_paths(app, order, production)
+    raw = original_raw if original_raw is not None else read(app, production['basePath'])
+    if hashlib.sha256(raw).hexdigest() != production['baseSha']:
+        return None, '原生產圖無法核對，無法對位商品預覽'
+    image = png(raw, production['size'], dpi=True)
+    historical = historical_profile(app, order, raw, image.size)
+    paths = archived_paths(app, order, {**production, 'profile': historical})
     if paths:
         try:
             mask, preview = (read(app, path) for path in paths)
-            return guide_assets(mask, preview, 'archive'), ''
+            product_images(mask, preview, image.getchannel('A'))
+            context = order['design_json'].get('editorContext') or {}
+            return {'mask':mask, 'preview':preview, 'source':'archive', 'historical':historical,
+                    'productType':context.get('productType'), 'printReady':bool(historical)}, ''
         except Exception:
             app.app.logger.warning('Archived order guide could not be decoded; checking catalog assets')
 
@@ -98,17 +145,18 @@ def product_guide(app, order_id, production):
     if not profile:
         return None, '此訂單的型號與款式缺少商品預覽或刀圖'
     try:
-        raw = read(app, production['basePath'])
-        if hashlib.sha256(raw).hexdigest() != production['baseSha']:
-            return None, '原生產圖無法核對，無法對位商品預覽'
-        image = png(raw, production['size'], dpi=True)
-        historical = historical_profile(app, order, raw, image.size)
         setting_names = ('print_w', 'print_h', 'print_x', 'print_y', 'print_angle')
         if not historical or not geometry_matches((profile.get(k) for k in setting_names), image.size, historical):
             return None, '商品設定與歷史列印尺寸、座標或方向無法核對'
         mask = public_image(app, profile['print_line_img'])
         preview = public_image(app, profile['preview_mask_img'])
-        return guide_assets(mask, preview, 'catalog', image.getchannel('A')), ''
+        product_images(mask, preview, image.getchannel('A'))
+        try:
+            ready = corroborated_catalog(app, order, {**production, 'profile':historical}, mask, preview)
+        except Exception:
+            ready = False
+        return {'mask':mask, 'preview':preview, 'source':'catalog', 'historical':historical,
+                'productType':product_type(model), 'printReady':ready}, ''
     except ValueError as error:
         message = str(error)
         if message == '原圖透明範圍與商品刀圖不符':
@@ -117,3 +165,13 @@ def product_guide(app, order_id, production):
     except Exception:
         app.app.logger.warning('Order guide assets could not be read from catalog storage')
         return None, '商品預覽或刀圖無法讀取'
+
+
+def product_guide(app, order_id, production):
+    product, notice = resolve_product(app, order_id, production)
+    if not product:
+        return None, notice
+    guide = guide_assets(product['mask'], product['preview'], product['source'])
+    guide.update(productType=product['productType'], printReady=product['printReady'],
+                 geometry=product['historical'] and [product['historical'][key] for key in GEOMETRY[:2]])
+    return guide, '' if product['printReady'] else '已顯示商品參考圖。歷史刀圖或定位證據不足，禁止送印。'

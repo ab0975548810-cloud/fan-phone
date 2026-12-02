@@ -8,6 +8,7 @@
   const editorURL = new URL(location.href);
   const order=decodeURIComponent(location.pathname.split('/').pop()),root='/api/admin/order-design/'+encodeURIComponent(order)+'/pixel';
   let work,busy=false,dirty=false,generation=0,checkpointQueued=false,durableGeneration=-1;
+  let productClip=null,printGuideReady=false;
   let checkpointWrite=Promise.resolve(), recoveryReady=false, recoveryUnavailable=false;
   const localImages=new Map();
   const props=()=>CUSTOM_PROPS.concat(['pixelErase','pixelExtractionMask','pixelExtractionBounds','pixelExtractionMaskKey','pixelBackdrop']);
@@ -69,48 +70,42 @@
   const status=message=>{document.getElementById('pixel-status').textContent=message;};
   async function loadProductGuide(path){
     const notice=document.getElementById('pixel-guide-status');
+    const validation=document.getElementById('pixel-print-status');
     const controller=new AbortController();
     const timer=setTimeout(()=>controller.abort(),20000);
     try{
       const response=await fetch(path,{signal:controller.signal});
       if(!response.ok)throw Error('商品預覽無法載入');
       const {guide,notice:reason}=await response.json();
-      if(!guide){notice.textContent=reason;return;}
-      const overlay=document.getElementById('phone-mask'),shell=document.getElementById('canvas-shell');
+      if(!guide){notice.textContent=reason;validation.textContent='缺少可驗證的歷史刀圖，禁止送印。';return;}
       const mask=new Image();
       mask.src=guide.mask;
       await mask.decode();
-      // Use the same guide artwork and full-frame mapping as the storefront.
-      // The Fabric canvas stays in the cropped 720 DPI coordinate system.
       const preview=new Image();
       preview.src=guide.preview;
       await preview.decode();
       const [left,top,width,height]=guide.crop;
-      const position={left:`${-left/width*100}%`,top:`${-top/height*100}%`,
-        right:'auto',bottom:'auto',width:`${100/width}%`,height:`${100/height}%`,display:'block'};
-      const boundary=document.createElement('img');
-      boundary.id='print-area-guide';boundary.alt='';
-      boundary.setAttribute('aria-hidden','true');
-      const guideScale=Math.min(1,900/Math.max(mask.naturalWidth,mask.naturalHeight));
-      const raster=BenfuwanPrintMask.renderEditorGuide(mask,Math.max(1,Math.round(mask.naturalWidth*guideScale)),
-        Math.max(1,Math.round(mask.naturalHeight*guideScale)),1);
-      boundary.src=raster.toDataURL('image/png');raster.width=raster.height=1;
-      Object.assign(boundary.style,position,{position:'absolute',objectFit:'fill',pointerEvents:'none',zIndex:'0'});
-      shell.prepend(boundary);canvas.wrapperEl.style.zIndex='1';
-      overlay.src=preview.src;
-      overlay.alt=guide.source==='archive'?'原訂單商品預覽':'商品後台上傳的預覽';
-      Object.assign(overlay.style,position);
-      shell.classList.add('bf-pixel-product-frame');
-      canvas.__bfProductFrame={left,top,width,height};
+      let geometry={width:canvas.width/width,height:canvas.height/height};
+      if(guide.geometry){
+        const [printW,printH]=guide.geometry,[frameW,frameH]=guide.maskFrame;
+        geometry=BenfuwanModelProfile.editorGeometry({product_type:guide.productType},
+          {printW,printH},{width:frameW,height:frameH});
+      }
+      productClip=BenfuwanPrintMask.mountCroppedEditorFrame(canvas,mask,preview,
+        {left,top,width,height,editorWidth:geometry.width,editorHeight:geometry.height},
+        guide.source==='archive'?'原訂單商品預覽':'商品後台上傳的預覽');
+      printGuideReady=guide.printReady;
+      notice.textContent=reason||(work.design.proof?.alphaExpansion?'按完成會按原刀圖重新產生生產圖，並保留已儲存的草稿。':'');
+      validation.textContent='';
+      rebuildBackground();
       window.BenfuwanEditorAccess?.fitCanvas?.();
-    }catch(_){notice.textContent='商品預覽或刀圖暫時無法載入，請重新開啟後核對。';}
+    }catch(_){validation.textContent='';notice.textContent='商品預覽或刀圖暫時無法載入，請重新開啟後核對。';}
     finally{clearTimeout(timer);}
   }
   window.submitOrder=()=>toast('修補模式不建立銷售訂單');window.confirmDesignToCart=()=>save();
   window.openPreview=()=>compare();
   window.startNewDesign=()=>false;
-  // Native bitmap repair has no catalog mask. The server enforces V1 alpha.
-  window.applyCaseBoundaryClip=()=>{if(typeof canvas!=='undefined'&&canvas)canvas.clipPath=null;};
+  window.applyCaseBoundaryClip=()=>{if(typeof canvas!=='undefined'&&canvas)canvas.clipPath=productClip;};
   window.addEventListener('beforeunload',e=>{if(dirty&&durableGeneration!==generation){e.preventDefault();e.returnValue='';}});
   const button=(text,id,fn)=>{const b=document.createElement('button');b.textContent=text;b.id=id;b.onclick=fn;return b;};
   let selecting=false,manualSelecting=false,firstCorner=null,originalPreview=null,previewBitmap=null,previewBackground=null,originalBackground=null,backdropBitmap=null;
@@ -159,8 +154,11 @@
       paint.clearRect(0,0,backdropBitmap.width,backdropBitmap.height);
       paint.globalCompositeOperation='source-over';paint.globalAlpha=backdrop.opacity;
       paint.fillStyle=backdrop.color;paint.fillRect(0,0,backdropBitmap.width,backdropBitmap.height);
-      paint.globalAlpha=1;paint.globalCompositeOperation='destination-in';
-      paint.drawImage(originalPreview,0,0,backdropBitmap.width,backdropBitmap.height);
+      paint.globalAlpha=1;
+      if(!printGuideReady){
+        paint.globalCompositeOperation='destination-in';
+        paint.drawImage(originalPreview,0,0,backdropBitmap.width,backdropBitmap.height);
+      }
       context.globalCompositeOperation='destination-over';context.drawImage(backdropBitmap,0,0,w,h);
     }
     context.globalCompositeOperation='source-over';
@@ -256,11 +254,12 @@
     blob=>blob?.size?ok(blob):no(Error('圖片編碼失敗，請重試')),'image/png'));
   const tileEdge=1024;
   function renderTile(design,objects,name,x,y,width,height){
-    const background=canvas.backgroundImage,view=canvas.viewportTransform.slice();
+    const background=canvas.backgroundImage,clip=canvas.clipPath,view=canvas.viewportTransform.slice();
     const skip=canvas.skipOffscreen;
     const settings=objects.map(o=>[o,o.visible,o.objectCaching]);
     try{
       canvas.backgroundImage=null;
+      canvas.clipPath=null;
       canvas.skipOffscreen=false;
       canvas.setViewportTransform([1,0,0,1,0,0]);
       settings.forEach(([o,v])=>o.set({visible:name==='erase'?!!o.pixelErase&&(v||!!o.pixelExtractionMask):v&&!o.pixelErase,objectCaching:false}));
@@ -269,7 +268,7 @@
         width:(width+.001)/design.factor,height:(height+.001)/design.factor
       });
     }finally{
-      canvas.backgroundImage=background;canvas.skipOffscreen=skip;canvas.setViewportTransform(view);
+      canvas.backgroundImage=background;canvas.clipPath=clip;canvas.skipOffscreen=skip;canvas.setViewportTransform(view);
       settings.forEach(([o,v,c])=>o.set({visible:v,objectCaching:c}));canvas.requestRenderAll();
     }
   }
@@ -310,7 +309,8 @@
         catch(e){emit('checkpoint-error');}
         reportRecovery();
       }
-      status('V'+work.version+' 已保存；V1 原圖未變更'+(work.design.proof?.alphaExpansion?'；此版移至原透明區，僅可保存／比較，禁止送印':'；尚未送印')+(dirty?'；另有尚未保存的修改':''));
+      document.getElementById('pixel-guide-status').textContent='';
+      status('V'+work.version+' 已保存'+(work.design.profile?'；尚未送印':'；缺少可驗證的商品刀圖，禁止送印')+(dirty?'；另有尚未保存的修改':''));
   }
   async function save(sendNow=false){
     if(!work||!recoveryReady||busy)return;
@@ -319,7 +319,8 @@
     const buttons=[document.getElementById('pixel-save'),document.querySelector('#page-editor .done')];
     buttons.forEach(button=>button.disabled=true);
     try{
-      if(dirty||!sendNow)await saveDraft();
+      const blockedLegacyDraft=work.design.proof?.alphaExpansion&&!work.design.proof?.printMask;
+      if(dirty||!sendNow||(blockedLegacyDraft&&printGuideReady))await saveDraft();
       if(!sendNow)return;
       if(dirty)throw Error('儲存期間設計又有變更，請按「完成」儲存最新修改');
       status('V'+work.version+' 已儲存，正在確認瑞印任務…');
@@ -404,12 +405,14 @@
       };
       const originalRecord=window.recordHistory;
       window.recordHistory=function(...args){
-        const background=canvas.backgroundImage;
+        const background=canvas.backgroundImage,clip=canvas.clipPath;
         canvas.backgroundImage=null;
+        canvas.clipPath=null;
         const previous=historyStack[historyIndex];
         try{return originalRecord.apply(this,args);}
         finally{
           canvas.backgroundImage=background;
+          canvas.clipPath=clip;
           if(recoveryReady&&historyStack[historyIndex]!==previous)mark();
           pruneImages();
         }
@@ -463,8 +466,7 @@
         for(const [x,y] of contour)ctx.fillRect(x-2,y-2,4,4);ctx.restore();
       });
       window.BenfuwanEditorAccess?.fitCanvas?.();canvas.renderAll();status('正在編輯 V'+work.version+(recovered?' · 已復原此裝置的未儲存草稿。':''));
-      if(!d.profile)document.getElementById('pixel-print-status').textContent=d.proof?.alphaExpansion
-        ?'此版本超出原圖透明安全範圍，禁止送印。':'缺少可驗證的歷史列印定位，禁止送印。';
+      if(!d.profile)document.getElementById('pixel-print-status').textContent='正在核對此草稿的刀圖及歷史列印定位。';
       void loadProductGuide(d.guidePath);
     }catch(e){navigate('page-editor');status(e.message);document.getElementById('pixel-save').disabled=true;}
   }

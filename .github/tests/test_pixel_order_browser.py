@@ -18,6 +18,7 @@ def run():
         browser=getattr(p,os.environ.get('BROWSER_ENGINE','webkit')).launch()
         for size,width,archived in (((2030,4241),390,True),((1899,1049),1280,False)):
             fx=fixtures.PixelTests();fx.setUp();app=fixtures.app
+            fx.mask_renderer.stop()
             order=app.commerce.store.order(fx.order);raw=fixtures.picture(size)
             Path(app.SAVE_DIR,order['print_path']).write_bytes(raw)
             with app.print_center.store.connection(True) as db:
@@ -28,15 +29,8 @@ def run():
             ImageDraw.Draw(cutline).rectangle((8,5,frame[0]-6,frame[1]-4),fill=(0,255,0,96))
             preview=Image.new('RGBA',frame)
             ImageDraw.Draw(preview).rectangle((0,0,frame[0]-1,frame[1]-1),outline=(230,80,20,255),width=3)
-            cutline_path=f'orders_{fx.order}_sources_archived.png'
             if archived:
-                preview_path=f'orders_{fx.order}_sources_preview.png'
-                Path(app.SAVE_DIR,cutline_path).write_bytes(fixtures.encode(cutline))
-                Path(app.SAVE_DIR,preview_path).write_bytes(fixtures.encode(preview))
-                order['design_json']={'modelId':order['model_id'],'styleId':order['style_id'],
-                    'production':{'printW':original_job['width_mm'],'printH':original_job['height_mm'],'maskPath':cutline_path},
-                    'editorContext':{'previewPath':preview_path,'printX':original_job['left_mm'],
-                                     'printY':original_job['top_mm'],'printAngle':original_job['angle']}}
+                order=fixtures.archive_guide(order,original_job,fixtures.encode(cutline),fixtures.encode(preview))
             else:
                 order['design_json']={}
                 shop,_=fx.fx.shop_snapshot()
@@ -52,6 +46,11 @@ def run():
                 sources={production['print_line_img']:fixtures.encode(cutline),production['preview_mask_img']:fixtures.encode(preview)}
                 provider=patch('order_cutline.public_image',side_effect=lambda _,url:sources[url])
                 provider.start();fx.addCleanup(provider.stop)
+                snapshots={older:fixtures.archive_guide({**order,'id':f'fixture-film-{older}'},
+                            original_job,fixtures.encode(cutline),fixtures.encode(preview),'camera_film')
+                           for older in (True,False)}
+                history=patch('order_cutline.catalog_archives',side_effect=lambda _app,_order,older:[snapshots[older]])
+                history.start();fx.addCleanup(history.stop)
             with app.commerce.store.connection() as db:
                 db.execute('UPDATE orders SET value=? WHERE id=?',(json.dumps(order),fx.order))
                 db.commit()
@@ -97,7 +96,7 @@ def run():
                 page.evaluate("()=>{recordHistory();const o=canvas.getObjects().find(o=>o.pixelErase);o.set('left',90);recordHistory();undoCanvas();}")
                 wait(page,"!restoringHistory && canvas.getObjects().find(o=>o.pixelErase)?.left===80")
                 page.evaluate('redoCanvas()');wait(page,"!restoringHistory && canvas.getObjects().find(o=>o.pixelErase)?.left===90")
-                assert page.evaluate('canvas.backgroundImage.selectable===false && !canvas.clipPath'),page.evaluate('({selectable:canvas.backgroundImage?.selectable,clip:canvas.clipPath?.toObject()})')
+                assert page.evaluate('canvas.backgroundImage.selectable===false && canvas.clipPath.excludeFromExport')
                 # Hidden additions must not appear in the final PNG, including below the edited region.
                 page.evaluate("()=>{canvas.add(new fabric.Rect({left:0,top:canvas.height*.8,width:canvas.width,height:canvas.height*.2,fill:'red',visible:false}));}")
                 fx.fx.fake.responses['/api/Device/receiveTask']={'code':0,'data':{'taskid':'pixel-browser-'+str(size[0]),'status':0}}

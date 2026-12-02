@@ -99,6 +99,14 @@
     return output;
   }
 
+  async function renderProductionMask(url, width, height) {
+    const source = await loadImage(url, '可印範圍讀取失敗');
+    const mask = normalizeMaskImage(source);
+    const output = resampleMask(mask, width, height);
+    try { return output.toDataURL('image/png'); }
+    finally { output.width = output.height = mask.canvas.width = mask.canvas.height = 1; }
+  }
+
   function ensureClip(target, url, retry = false) {
     const key = [url, target.width, target.height].join('|');
     let state = states.get(target);
@@ -123,13 +131,7 @@
         // Print mask 與 preview overlay 各自以完整 source frame scale-to-fill
         // 到同一 editor canvas；兩張素材不必有相同的 raster resolution。
         // normalized mask 僅保留給既有 production PNG 輸出，不回頭改寫前台座標。
-        state.clip = new fabric.Image(img, {
-          left: 0, top: 0, originX: 'left', originY: 'top',
-          scaleX: target.width / img.naturalWidth,
-          scaleY: target.height / img.naturalHeight,
-          absolutePositioned: true, selectable: false, evented: false,
-          excludeFromExport: true
-        });
+        state.clip = editorClip(target, img);
         target.clipPath = state.clip;
         target.requestRenderAll();
         return state;
@@ -160,8 +162,7 @@
     }).then(([, overlayState]) => {
       if (canvas !== target || ctx !== context || context.printLineUrl !== maskUrl || context.maskUrl !== overlayUrl) return;
       if (!overlay) return;
-      overlay.src = overlayState.dataUrl;
-      overlay.style.display = overlayState.dataUrl ? 'block' : 'none';
+      showEditorOverlay(overlayState.dataUrl);
       refreshFilmDisplay(target);
     }).catch(error => {
       if (canvas === target && typeof toast === 'function') toast(/[\u3400-\u9fff]/.test(error.message) ? error.message : '可印範圍無法讀取，請聯絡店家。');
@@ -311,7 +312,30 @@
     return layer;
   }
 
-  function applyEditorGuide(target, mask) {
+  function productFrameStyle(frame) {
+    return frame ? {left:`${-frame.left/frame.width*100}%`,top:`${-frame.top/frame.height*100}%`,
+      right:'auto',bottom:'auto',width:`${100/frame.width}%`,height:`${100/frame.height}%`}
+      : {left:'0',top:'0',right:'0',bottom:'0',width:'100%',height:'100%'};
+  }
+
+  function editorClip(target, mask, frame) {
+    const width = target.width / (frame?.width || 1), height = target.height / (frame?.height || 1);
+    return new fabric.Image(mask, {
+      left: -(frame?.left || 0)*width, top: -(frame?.top || 0)*height,
+      originX:'left', originY:'top', scaleX:width/mask.naturalWidth, scaleY:height/mask.naturalHeight,
+      absolutePositioned:true, selectable:false, evented:false, excludeFromExport:true
+    });
+  }
+
+  function showEditorOverlay(src, frame, alt) {
+    const overlay = document.getElementById('phone-mask');
+    if (!overlay) return;
+    if (overlay.getAttribute('src') !== src) overlay.src = src;
+    overlay.alt = alt || '';
+    Object.assign(overlay.style, productFrameStyle(frame), {display:src?'block':'none'});
+  }
+
+  function applyEditorGuide(target, mask, frame) {
     const shell = document.getElementById('canvas-shell');
     if (!shell) return;
     let guide = document.getElementById('print-area-guide');
@@ -323,17 +347,40 @@
       guide.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:fill;pointer-events:none;z-index:0';
       shell.prepend(guide);
     }
+    const width = frame?.editorWidth || target.width, height = frame?.editorHeight || target.height;
     const scale = target.__bfFilmDisplayScale || 1;
-    const key = [target.width, target.height, scale, previewDpr()].join('|');
+    const key = [width, height, scale, previewDpr()].join('|');
     if (!target.__bfFilmRetina || guide.__bfMask !== mask || guide.__bfResolution !== key) {
-      guide.src = renderEditorGuide(mask, target.width, target.height, previewDpr(), scale).toDataURL('image/png');
+      const bitmap = renderEditorGuide(mask, width, height, previewDpr(), scale);
+      guide.src = bitmap.toDataURL('image/png');
+      bitmap.width = bitmap.height = 1;
       guide.__bfMask = mask;
       guide.__bfResolution = key;
     }
+    Object.assign(guide.style, productFrameStyle(frame));
     guide.style.display = 'block';
     target.wrapperEl.style.zIndex = '1';
     const oldGuide = document.getElementById('safe-guide');
     if (oldGuide) oldGuide.style.display = 'none';
+  }
+
+  function mountCroppedEditorFrame(target, mask, preview, frame, alt) {
+    const shell=document.getElementById('canvas-shell');
+    let backdrop=shell.querySelector('.bf-product-frame-background');
+    if(!backdrop){
+      backdrop=document.createElement('div');
+      backdrop.className='canvas-shell bf-product-frame-background';
+      backdrop.setAttribute('aria-hidden','true');
+      shell.prepend(backdrop);
+    }
+    Object.assign(backdrop.style,productFrameStyle(frame),{position:'absolute',pointerEvents:'none'});
+    shell.classList.add('bf-pixel-product-frame');
+    target.__bfProductFrame=frame;
+    const clip=editorClip(target,mask,frame);
+    target.clipPath=clip;
+    applyEditorGuide(target,mask,frame);
+    showEditorOverlay(preview.src,frame,alt);
+    return clip;
   }
 
   function refreshFilmDisplay(target) {
@@ -344,8 +391,7 @@
     // The validated original full-frame PNG already has sufficient resolution.
     // Avoid enlarging its logical-canvas raster; preview/export keep their cache.
     if (overlay && preview?.overlay && preview.image && !preview.error) {
-      if (overlay.getAttribute('src') !== preview.image.src) overlay.src = preview.image.src;
-      overlay.style.display = 'block';
+      showEditorOverlay(preview.image.src);
     }
   }
 
@@ -431,6 +477,8 @@
     ensureClip,
     ensurePreviewOverlay,
     renderPrint,
+    renderProductionMask,
+    mountCroppedEditorFrame,
     pixelsForMm: mm => Math.round(Number(mm) * PIXELS_PER_MM)
   });
 
