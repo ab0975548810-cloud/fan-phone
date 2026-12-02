@@ -50,7 +50,8 @@
       const maxW=Math.max(1,workspace.clientWidth-padding),maxH=Math.max(1,workspace.clientHeight-padding);
       // Display-only fit: allow a physically small landscape film to grow to a usable size.
       // Both axes share one scale; Fabric's logical pixels and print dimensions are unchanged.
-      const ratio=Math.min(maxW/logicalW,maxH/logicalH);
+      const frame=canvas.__bfProductFrame;
+      const ratio=Math.min(maxW*(frame?.width||1)/logicalW,maxH*(frame?.height||1)/logicalH);
       const displayW=logicalW*ratio,displayH=logicalH*ratio;
       if(film){
         // Fabric 5 normally allocates logical pixels * DPR, although cssOnly
@@ -73,6 +74,11 @@
         canvas.__bfFilmPixelRatio=ratio*Math.max(1,Math.min(Number(window.devicePixelRatio)||1,3));
       }
       shell.style.width=displayW+'px';shell.style.height=displayH+'px';
+      if(frame){
+        const x=(frame.left+frame.width/2-.5)*displayW/frame.width;
+        const y=(frame.top+frame.height/2-.5)*displayH/frame.height;
+        shell.style.transform=`translate(${x}px,${y}px)`;
+      }
       // initCanvas applies its own transform scale. Once this responsive fit
       // takes over, leaving that transform in place scales Fabric a second
       // time while the shell and mask keep the cssOnly dimensions.
