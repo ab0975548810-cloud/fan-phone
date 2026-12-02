@@ -74,7 +74,7 @@
   window.applyCaseBoundaryClip=()=>{if(typeof canvas!=='undefined'&&canvas)canvas.clipPath=null;};
   window.addEventListener('beforeunload',e=>{if(dirty&&durableGeneration!==generation){e.preventDefault();e.returnValue='';}});
   const button=(text,id,fn)=>{const b=document.createElement('button');b.textContent=text;b.id=id;b.onclick=fn;return b;};
-  let selecting=false,manualSelecting=false,firstCorner=null,originalPreview=null,previewBitmap=null,previewBackground=null,originalBackground=null;
+  let selecting=false,manualSelecting=false,firstCorner=null,originalPreview=null,previewBitmap=null,previewBackground=null,originalBackground=null,backdropBitmap=null;
   const fabricImage=url=>new Promise((resolve,reject)=>fabric.Image.fromURL(url,im=>im?resolve(im):reject(Error('提取素材無法載入')),{crossOrigin:'anonymous'}));
   let contour=null;
   function updateSelectionMode(){
@@ -106,14 +106,23 @@
     context.setTransform(previewBitmap.width/w,0,0,previewBitmap.height/h,0,0);
     context.clearRect(0,0,w,h);
     context.drawImage(originalPreview,0,0,w,h);
-    if(backdrop){
-      context.globalCompositeOperation='source-atop';context.globalAlpha=backdrop.opacity;
-      context.fillStyle=backdrop.color;context.fillRect(0,0,w,h);context.globalAlpha=1;
-    }
     context.globalCompositeOperation='destination-out';
     for(const obj of masks){
       const source=obj.getElement();
       if(source)context.drawImage(source,obj.left,obj.top,obj.width*obj.scaleX,obj.height*obj.scaleY);
+    }
+    if(backdrop){
+      if(!backdropBitmap){
+        backdropBitmap=document.createElement('canvas');
+        backdropBitmap.width=previewBitmap.width;backdropBitmap.height=previewBitmap.height;
+      }
+      const paint=backdropBitmap.getContext('2d');
+      paint.clearRect(0,0,backdropBitmap.width,backdropBitmap.height);
+      paint.globalCompositeOperation='source-over';paint.globalAlpha=backdrop.opacity;
+      paint.fillStyle=backdrop.color;paint.fillRect(0,0,backdropBitmap.width,backdropBitmap.height);
+      paint.globalAlpha=1;paint.globalCompositeOperation='destination-in';
+      paint.drawImage(originalPreview,0,0,backdropBitmap.width,backdropBitmap.height);
+      context.globalCompositeOperation='destination-over';context.drawImage(backdropBitmap,0,0,w,h);
     }
     context.globalCompositeOperation='source-over';
     canvas.setBackgroundImage(previewBackground,()=>canvas.requestRenderAll());
@@ -434,7 +443,9 @@
       canvas=null;
     }
     if(previewBitmap)previewBitmap.width=previewBitmap.height=0;
+    if(backdropBitmap)backdropBitmap.width=backdropBitmap.height=0;
     previewBitmap=previewBackground=originalPreview=originalBackground=null;
+    backdropBitmap=null;
   });
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();
 })();

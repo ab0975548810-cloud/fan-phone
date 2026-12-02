@@ -103,14 +103,14 @@ def _compose(raw, overlay_raw, erase_raw, allow_draft_expansion=False, backdrop=
     # Erase original pixels *before* applying the moved overlay. Otherwise a
     # relocated object crossing its old bounds was erased again on export.
     reduced=base.copy()
+    reduced.putalpha(ImageChops.subtract(alpha,erased))
+    merged=Image.alpha_composite(reduced,overlay)
     if backdrop:
         color, opacity=backdrop
         paint=Image.new('RGBA',base.size,ImageColor.getrgb(color))
-        paint.putalpha(alpha)
-        reduced=Image.blend(base,paint,opacity)
+        paint.putalpha(allowed.point(lambda value:round(value*opacity)))
+        merged=Image.alpha_composite(paint,merged)
         touched=ImageChops.lighter(touched,allowed)
-    reduced.putalpha(ImageChops.subtract(alpha,erased))
-    merged=Image.alpha_composite(reduced,overlay)
     output=Image.composite(merged,base,touched)
     outside=touched.point(lambda x:0 if x else 255)
     for band in range(4):

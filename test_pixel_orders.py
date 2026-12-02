@@ -151,10 +151,13 @@ class PixelTests(unittest.TestCase):
 
     def test_background_does_not_extend_original_alpha(self):
         transparent=encode(Image.new('RGBA',(72,144)))
-        output,_=compose(self.raw,transparent,transparent,backdrop=('#ff0000',1))
+        erase=Image.new('RGBA',(72,144))
+        ImageDraw.Draw(erase).rectangle((29,29,31,31),fill='white')
+        output,_=compose(self.raw,transparent,encode(erase),backdrop=('#ff0000',1))
         result=Image.open(io.BytesIO(output))
         self.assertEqual(result.getpixel((0,0)),(15,25,35,0))
-        self.assertEqual(result.getpixel((20,20)),(255,0,0,255))
+        self.assertEqual(result.getpixel((20,20)),(20,90,140,255))
+        self.assertEqual(result.getpixel((30,30)),(255,0,0,255))
 
     def test_16_bit_color_is_not_silently_reduced(self):
         import struct,zlib
