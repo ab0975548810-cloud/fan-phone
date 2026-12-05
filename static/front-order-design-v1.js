@@ -138,7 +138,8 @@
       void loadEditorLibraries();
       work=await api('/open');const d=work.design,p=d.production,c=d.editorContext||{};
       const profile={preview_mask_img:c.previewPath||p.maskPath,print_line_img:p.maskPath,print_w:p.printW,print_h:p.printH,print_x:c.printX||0,print_y:c.printY||0,print_angle:c.printAngle||0};
-      if(p.filmFrame)profile.film_bleed_mm=p.filmFrame.bleed;
+      if(p.filmFrame)Object.assign(profile,{film_bleed_mm:p.filmFrame.bleed,film_pages:p.filmFrame.sources,
+        film_rotated_xy:p.filmFrame.rotatedXY});
       const model={id:d.modelId,name:c.modelName||d.modelId,status:true,brand:'訂單快照',product_type:c.productType||'phone_case',direct_style_id:d.styleId,case_profiles:{[d.styleId]:profile}};
       const style={id:d.styleId,name:c.styleName||d.styleId,status:true,product_type:model.product_type,price:1,colors:[]};
       shopData.models=[model];shopData.styles=[style];shopData.brands=['訂單快照'];
@@ -154,7 +155,7 @@
       const restoreSources=(objects,assets)=>{for(const o of objects){if(o.orderOutlineSourceId){const a=assets?.find(a=>a.id===o.orderOutlineSourceId);if(!a)throw Error('描邊原始素材缺失');o.aiOutlineSource=a.src;}restoreSources(o._objects||o.objects||[],assets);}};restoreSources(canvas.getObjects(),d.sourceAssets);
       if(d.layer_contract_version){const state=structuredClone(d.editorState);restoreSources(state.initial,state.sourceAssets);canvas.layer_contract_version=d.layer_contract_version;canvas.templateState=BenfuwanMultilayer.freeze(state);}
       rehydrateCanvas();await core().textFonts(canvas);await core().rehydrate(canvas);
-      await BenfuwanPrintMask.ensureClip(canvas,ctx.filmFrame?ctx.maskUrl:ctx.printLineUrl);
+      await BenfuwanPrintMask.ensureClip(canvas,ctx.filmFrame?ctx.maskUrl:ctx.printLineUrl,false,ctx.filmFrame);
       restoringHistory=false;historyStack=[];historyIndex=-1;recordHistory(true);renderLayerList();canvas.renderAll();
       window.BenfuwanEditorAccess?.fitCanvas?.();
       ready=true;finish.disabled=false;document.getElementById('order-design-save').disabled=false;

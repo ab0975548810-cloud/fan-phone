@@ -61,18 +61,23 @@
     const printH = Number(raw && raw.print_h);
     const printX = Number(raw && raw.print_x) || 0;
     const printY = Number(raw && raw.print_y) || 0;
+    const printAngle = Number(raw && raw.print_angle) || 0;
+    const filmBleed = Number(raw?.film_bleed_mm);
     const filmFrame=isFilm(model)&&raw?.film_bleed_mm!=null
-      ?Object.freeze({version:'physical-film-v1',width:printW,height:printH,left:printX,top:printY,bleed:Number(raw.film_bleed_mm)})
+      ?Object.freeze({version:'physical-film-v1',width:printW,height:printH,left:printX,top:printY,
+        angle:printAngle,bleed:filmBleed,sources:raw.film_pages,
+        ...(filmBleed>0&&printAngle%360?{rotatedXY:raw.film_rotated_xy}:{})})
       :null;
     const missing = [];
     if (!previewUrl) missing.push('preview_mask_img');
     if (!printUrl) missing.push('print_line_img');
     if (!Number.isFinite(printW) || printW <= 0) missing.push('print_w');
     if (!Number.isFinite(printH) || printH <= 0) missing.push('print_h');
+    if (filmFrame && (!filmFrame.sources?.preview || !filmFrame.sources?.production)) missing.push('film_pages');
     return Object.freeze({
       ready: missing.length === 0, missing, previewUrl, printUrl, printW, printH,
       printX, printY, filmFrame,
-      printAngle: Number(raw && raw.print_angle) || 0,
+      printAngle,
       legacy: Boolean(raw && raw === model),
     });
   }

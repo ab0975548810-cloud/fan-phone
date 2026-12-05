@@ -80,7 +80,7 @@
     if(!(width>0&&height>0)||width*height>MAX_PIXELS)throw new Error('手機殼生產尺寸設定有誤，請聯絡店家。');
     const maskUrl=context.printLineUrl||'';
     if(!maskUrl)throw new Error('這個型號尚未設定可印範圍，請聯絡店家。');
-    const state=await maskApi.ensureClip(target,frame?context.maskUrl:maskUrl,true);
+    const state=await maskApi.ensureClip(target,frame?context.maskUrl:maskUrl,true,frame);
     const physicalMask=frame?await maskApi.loadImage(maskUrl,'打印線圖無法載入'):null;
     if(canvas!==target||ctx!==context||context.printLineUrl!==maskUrl)throw new Error('型號或設計已切換，請重新按「完成」。');
     await new Promise(resolve=>requestAnimationFrame(resolve));

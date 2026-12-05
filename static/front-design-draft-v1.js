@@ -300,7 +300,7 @@
 
       restoringHistory = true;
       await loadCanvasJson(canvas, inspection.canvasJson);
-      if (ctx.printLineUrl) await window.BenfuwanPrintMask.ensureClip(canvas,ctx.filmFrame?ctx.maskUrl:ctx.printLineUrl);
+      if (ctx.printLineUrl) await window.BenfuwanPrintMask.ensureClip(canvas,ctx.filmFrame?ctx.maskUrl:ctx.printLineUrl,false,ctx.filmFrame);
       if (canvas.getObjects().length !== inspection.canvasJson.objects.length)
         throw Error('圖片未完整恢復，請確認連線後再試。');
       rehydrateCanvas();

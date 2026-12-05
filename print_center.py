@@ -780,15 +780,14 @@ class PrintService:
         source_profile = _complete_model_style_profile(model, style_id)
         if not source_profile:
             raise PrintError("BAD_MODEL_PROFILE", "預覽遮罩、打印線圖與列印尺寸必須完整", 400)
-        from physical_film import KEY, frame_for, validate_png
+        from physical_film import KEY, calibrate
         if KEY in source_profile:
             from editable_stickers import public_image
             try:
                 if product_type(model) != 'camera_film':
                     raise ValueError('固定毫米出血只適用於鏡頭底膜')
-                frame = frame_for(source_profile)
-                validate_png(public_image(self.app, source_profile['preview_mask_img']), frame, preview=True)
-                validate_png(public_image(self.app, source_profile['print_line_img']), frame)
+                calibrate(source_profile, public_image(self.app, source_profile['preview_mask_img']),
+                          public_image(self.app, source_profile['print_line_img']))
             except (ValueError, OSError) as exc:
                 raise PrintError("BAD_FILM_FRAME", str(exc), 400) from exc
         profile_values = {
