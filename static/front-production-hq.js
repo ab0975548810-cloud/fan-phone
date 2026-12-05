@@ -39,10 +39,9 @@
 
   const gate=createGate();
 
-  // For camera-back films, the final customer preview and the order thumbnail
-  // must be derived from the SAME raster that is uploaded as print.png.
-  // The legacy source-frame mockup and production alpha-bounds crop differ.
-  function showFilmProductionPreview(output,context,width,height){
+  // Store the specimen preview in calibrated mode. Legacy film thumbnails
+  // still come from the original print-derived preview.
+  function showFilmProductionPreview(output,context,width,height,physical=false){
     const profile=window.BenfuwanModelProfile;
     const model=typeof shopData==='undefined'?null:(shopData.models||[])
       .find(item=>String(item.id)===String(context.modelId));
@@ -58,15 +57,15 @@
       g.imageSmoothingQuality='high';
       g.drawImage(output,0,0,width,height,0,0,thumb.width,thumb.height);
       const preview=thumb.toDataURL('image/png');
-      // Store the real print-derived preview; do not save a conflicting
-      // source-frame mockup for this product.
       context.mockupBase64=preview;
       const image=document.getElementById('preview-image');
       if(image)image.src=preview;
       const checker=document.querySelector('.design-checker');
       if(checker)checker.style.aspectRatio=width+' / '+height;
       const info=document.querySelector('.preview-info p');
-      if(info)info.textContent='此預覽直接來自將送往銳印的 720 DPI 生產圖。鏡頭孔透明處不印刷；請核對圖案與孔位，若與編輯畫面不同請返回調整。';
+      if(info)info.textContent=physical
+        ?'這是依實物外形顯示的底膜預覽。生產檔另外保留印刷出血。'
+        :'此預覽直接來自將送往銳印的 720 DPI 生產圖。鏡頭孔透明處不印刷；請核對圖案與孔位，若與編輯畫面不同請返回調整。';
     }finally{
       thumb.width=thumb.height=1;
     }
@@ -75,25 +74,40 @@
   async function rebuildHQ(target,context){
     const maskApi=window.BenfuwanPrintMask;
     if(!maskApi)throw new Error('高清生產圖元件尚未載入，請重新整理後再試。');
-    const width=pixelsForMm(context.printW),height=pixelsForMm(context.printH);
+    const frame=context.filmFrame;
+    const border=frame?2*frame.bleed:0;
+    const width=pixelsForMm(context.printW+border),height=pixelsForMm(context.printH+border);
     if(!(width>0&&height>0)||width*height>MAX_PIXELS)throw new Error('手機殼生產尺寸設定有誤，請聯絡店家。');
     const maskUrl=context.printLineUrl||'';
     if(!maskUrl)throw new Error('這個型號尚未設定可印範圍，請聯絡店家。');
-    const state=await maskApi.ensureClip(target,maskUrl,true);
+    const state=await maskApi.ensureClip(target,frame?context.maskUrl:maskUrl,true);
+    const physicalMask=frame?await maskApi.loadImage(maskUrl,'打印線圖無法載入'):null;
     if(canvas!==target||ctx!==context||context.printLineUrl!==maskUrl)throw new Error('型號或設計已切換，請重新按「完成」。');
     await new Promise(resolve=>requestAnimationFrame(resolve));
-    const output=maskApi.renderPrint(target,state.mask,width,height);
+    const output=frame?maskApi.renderPhysicalFilm(target,physicalMask,width,height,frame)
+      :maskApi.renderPrint(target,state.mask,width,height);
     let data;
     try{
       data=pngDensity(output.toDataURL('image/png'));
       if(canvas!==target||ctx!==context||context.printLineUrl!==maskUrl)throw new Error('型號或設計已切換，請重新按「完成」。');
-      showFilmProductionPreview(output,context,width,height);
+      if(frame){
+        const previewWidth=pixelsForMm(context.printW),previewHeight=pixelsForMm(context.printH);
+        const preview=maskApi.renderPhysicalFilm(target,state.image,previewWidth,previewHeight,frame,true);
+        try{showFilmProductionPreview(preview,context,previewWidth,previewHeight,true);}
+        finally{preview.width=preview.height=1;}
+      }else showFilmProductionPreview(output,context,width,height);
     }finally{
       output.width=output.height=1;
     }
     context.printBase64=data;
-    context.productionMeta={ppm:PPM,dpi:720,width,height,maskBounds:{...state.mask.bounds}};
-    console.info('[PRINT] normalized 720 DPI production PNG ready',width,height,state.mask.bounds);
+    context.productionMeta={ppm:PPM,dpi:720,width,height,...(frame?{filmFrame:frame}:{maskBounds:{...state.mask.bounds}})};
+    if(frame){
+      const overlay=document.getElementById('preview-phone-mask');
+      if(overlay)overlay.style.display='none';
+      document.getElementById('preview-title').textContent=[context.modelName,context.styleName].filter(Boolean).join('・');
+      navigate('page-preview');
+    }
+    console.info('[PRINT] 720 DPI production PNG ready',width,height,frame||state.mask.bounds);
     return context.productionMeta;
   }
 
@@ -111,8 +125,11 @@
     const target=canvas,context=ctx;
     context.productionMeta=null;
     const work=gate.begin(context,async()=>{
-      const result=typeof oldOpen==='function'?await oldOpen.apply(this,arguments):undefined;
-      if(canvas!==target||ctx!==context||!context.mockupBase64)throw new Error('預覽尚未完成，請再試一次。');
+      let result;
+      if(!context.filmFrame){
+        result=typeof oldOpen==='function'?await oldOpen.apply(this,arguments):undefined;
+        if(canvas!==target||ctx!==context||!context.mockupBase64)throw new Error('預覽尚未完成，請再試一次。');
+      }
       context.printBase64=null;
       setBusy(true,'正在完成 720 DPI 高清生產圖...');
       await rebuildHQ(target,context);

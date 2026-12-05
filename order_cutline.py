@@ -144,6 +144,9 @@ def resolve_product(app, order_id, production, original_raw=None):
     profile = _complete_model_style_profile(model, order['style_id'])
     if not profile:
         return None, '此訂單的型號與款式缺少商品預覽或刀圖'
+    from physical_film import KEY
+    if KEY in profile:
+        return None, '目前商品採用固定毫米刀圖，須使用歷史封存的圖層及定位'
     try:
         setting_names = ('print_w', 'print_h', 'print_x', 'print_y', 'print_angle')
         if not historical or not geometry_matches((profile.get(k) for k in setting_names), image.size, historical):

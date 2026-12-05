@@ -146,7 +146,8 @@
   window.applyCaseBoundaryClip = function () {
     if (typeof canvas === 'undefined' || !canvas) return;
     const target = canvas, context = ctx;
-    const maskUrl = context.printLineUrl || '', overlayUrl = context.maskUrl || '';
+    const overlayUrl = context.maskUrl || '';
+    const maskUrl = context.filmFrame ? overlayUrl : context.printLineUrl || '';
     const overlay = document.getElementById('phone-mask');
     const editorGuide = document.getElementById('print-area-guide');
     if (editorGuide) editorGuide.style.display = 'none';
@@ -157,9 +158,13 @@
       }
     });
     ensureClip(target, maskUrl).then(async state => {
+      if (canvas !== target || ctx !== context) return;
       applyEditorGuide(target, state.image);
+      if (context.filmFrame) return;
       return [state, await ensurePreviewOverlay(target, overlayUrl)];
-    }).then(([, overlayState]) => {
+    }).then(result => {
+      if (!result) return;
+      const [, overlayState] = result;
       if (canvas !== target || ctx !== context || context.printLineUrl !== maskUrl || context.maskUrl !== overlayUrl) return;
       if (!overlay) return;
       showEditorOverlay(overlayState.dataUrl);
@@ -237,6 +242,48 @@
     g.globalCompositeOperation = 'source-over';
     source.width = source.height = 1;
     maskLayer.width = maskLayer.height = 1;
+    return output;
+  }
+
+  function renderPhysicalFilm(target, mask, width, height, frame, preview = false) {
+    const bleed = preview ? 0 : frame.bleed;
+    const pxPerMmX = width / (frame.width + 2 * bleed);
+    const pxPerMmY = height / (frame.height + 2 * bleed);
+    // The designer's origin is the top-left of the nominal substrate.
+    // Adding an envelope only translates that origin into the padded raster.
+    const transform = [
+      pxPerMmX * frame.width / target.width, 0, 0,
+      pxPerMmY * frame.height / target.height, pxPerMmX * bleed, pxPerMmY * bleed
+    ];
+    const output = makeCanvas(width, height);
+    const g = output.getContext('2d');
+    const previous = {
+      width: target.width, height: target.height, viewportTransform: target.viewportTransform,
+      clipPath: target.clipPath, interactive: target.interactive, enableRetinaScaling: target.enableRetinaScaling,
+      contextTop: target.contextTop
+    };
+    try {
+      Object.assign(target, {
+        width, height, viewportTransform: transform, clipPath: null, interactive: false,
+        enableRetinaScaling: false, contextTop: null
+      });
+      target.renderCanvas(g, target.getObjects().filter(o => !['guide', 'slot-guide'].includes(o.role)));
+    } finally {
+      Object.assign(target, previous);
+      target.calcViewportBoundaries();
+      target.requestRenderAll();
+    }
+    if (preview) {
+      g.globalCompositeOperation = 'destination-over';
+      g.fillStyle = '#f8f8f8';
+      g.fillRect(0, 0, width, height);
+    }
+    g.imageSmoothingEnabled = true;
+    g.imageSmoothingQuality = 'high';
+    g.globalCompositeOperation = 'destination-in';
+    // The transparent margins in the uploaded PNG are part of its registration.
+    g.drawImage(mask, 0, 0, width, height);
+    g.globalCompositeOperation = 'source-over';
     return output;
   }
 
@@ -477,6 +524,7 @@
     ensureClip,
     ensurePreviewOverlay,
     renderPrint,
+    renderPhysicalFilm,
     renderProductionMask,
     mountCroppedEditorFrame,
     pixelsForMm: mm => Math.round(Number(mm) * PIXELS_PER_MM)

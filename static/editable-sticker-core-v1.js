@@ -198,7 +198,7 @@
     };
     const objs=c.getObjects().filter(o=>!['guide','slot-guide'].includes(o.role));for(const [i,r] of data.objects.entries())await visit(r,objs[i]);
     const coverage=await fontManifest();
-    return {...data,orderDesignVersion:1,render_contract_version:VERSION,fontHashes:Object.fromEntries(Object.entries(coverage).map(([key,value])=>[key,value.sha256])),logicalCanvas:{width:c.width,height:c.height},production:{printW:context.printW,printH:context.printH},modelId:context.modelId,styleId:context.styleId};
+    return {...data,orderDesignVersion:1,render_contract_version:VERSION,fontHashes:Object.fromEntries(Object.entries(coverage).map(([key,value])=>[key,value.sha256])),logicalCanvas:{width:c.width,height:c.height},production:{printW:context.printW,printH:context.printH,...(context.filmFrame?{filmFrame:context.filmFrame}:{})},modelId:context.modelId,styleId:context.styleId};
   }
   async function render(data,maskSrc,width,height){
     const c=new fabric.StaticCanvas(null,{width:data.logicalCanvas.width,height:data.logicalCanvas.height,enableRetinaScaling:false});
@@ -209,8 +209,9 @@
       await window.BenfuwanMultilayer?.prepareRender(c,data);await rehydrate(c);
       c.getObjects().forEach(o=>o.set('objectCaching',false));
       const image=await new Promise((resolve,reject)=>{const im=new Image();im.onload=()=>resolve(im);im.onerror=()=>reject(Error('生產遮罩無法載入'));im.src=maskSrc;});
-      const mask=BenfuwanPrintMask.normalizeMaskImage(image);
-      const output=BenfuwanPrintMask.renderPrint(c,mask,width,height);
+      const frame=data.production?.filmFrame;
+      const output=frame?BenfuwanPrintMask.renderPhysicalFilm(c,image,width,height,frame)
+        :BenfuwanPrintMask.renderPrint(c,BenfuwanPrintMask.normalizeMaskImage(image),width,height);
       return {png:output.toDataURL('image/png'),layouts:c.getObjects().filter(o=>['text','textbox','i-text'].includes(o.type)).map(o=>({id:o.editableStickerInstanceId||o.role,fontSize:o.fontSize,left:o.left,top:o.top,lines:o._textLines.map(a=>a.join(''))}))};
     }finally{c.dispose();}
   }

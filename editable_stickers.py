@@ -293,6 +293,8 @@ def public_image(app, url):
 
 def snapshot(app, design, order_id, model, style_id, upload_paths):
     from print_center import _complete_model_style_profile
+    from catalog_products import product_type
+    from physical_film import frame_for, validate_png
     design=validate(copy.deepcopy(design))
     if design.get('layer_contract_version')=='multilayer-v1':
         from multilayer_templates import verify_design
@@ -306,6 +308,15 @@ def snapshot(app, design, order_id, model, style_id, upload_paths):
     for key, source in (('printW','print_w'),('printH','print_h')):
         if abs(float((design.get('production') or {}).get(key,0))-float(profile[source])) > .001:
             raise ValueError('生產尺寸已更新，請重新設計')
+    frame = frame_for(profile) if product_type(model) == 'camera_film' else None
+    if (design.get('production') or {}).get('filmFrame') != frame:
+        raise ValueError('底膜的物理座標或出血設定已更新，請重新開啟設計')
+    if frame:
+        logical = design['logicalCanvas']
+        if design.get('orderDesignVersion') != 1 or abs(
+            logical['width'] / logical['height'] - frame['width'] / frame['height']
+        ) > .00001:
+            raise ValueError('底膜設計未使用已校準的實物畫布')
     from design_sources import receipt, stored_path, read
     seen={};total=0
     pixels=0
@@ -325,6 +336,8 @@ def snapshot(app, design, order_id, model, style_id, upload_paths):
     # The renderer decodes the frozen mask as well as sources. Apply the same
     # total pixel budget here before promoting any private order artifacts.
     mask=public_image(app,profile['print_line_img'])
+    if frame:
+        validate_png(mask, frame)
     mask_width,mask_height=image_bytes(mask)
     if pixels+mask_width*mask_height>MAX_SOURCE_PIXELS:
         raise ValueError('原始素材與生產遮罩總像素過多，請減少圖片')
@@ -361,6 +374,8 @@ def snapshot(app, design, order_id, model, style_id, upload_paths):
     mask_path=intended if app.USE_SUPABASE else intended.replace('/','_')
     upload_paths.append(mask_path);app.upload_private_bytes(intended,mask)
     design['production']={'printW':float(profile['print_w']),'printH':float(profile['print_h']), 'maskPath':mask_path,'maskUrl':profile['print_line_img']}
+    if frame:
+        design['production']['filmFrame'] = frame
     design['fontHashes']=hashes
     if design.get('orderDesignVersion') == 1:
         from order_designs import checkout_context
@@ -456,6 +471,9 @@ def render(app, order, profile, read):
         mask=resource(contract['maskPath'])
     with _render_stage(app, order, 'geometry', 'PRODUCTION_GEOMETRY_INVALID', '生產尺寸無效'):
         width=int(math.floor(float(profile['width_mm'])*720/25.4+.5));height=int(math.floor(float(profile['height_mm'])*720/25.4+.5))
+        if contract.get('filmFrame'):
+            from physical_film import pixels
+            width, height = pixels(contract['filmFrame'])
         if width<=0 or height<=0 or width*height>18000000:raise ValueError('生產尺寸無效')
     with _render_stage(app, order, 'admission', 'PRODUCTION_RENDERER_BUSY', '生產重繪忙碌，請稍後再試', retryable=True):
         if not _RENDER_SLOT.acquire(timeout=5):raise ValueError('renderer slot unavailable')

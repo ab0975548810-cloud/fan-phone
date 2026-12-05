@@ -782,7 +782,7 @@ def create_order():
         if payment_method not in ('現金', 'LINE Pay'):
             raise ValueError('付款方式錯誤')
 
-        from checkout_preparation import archive_design, artifact_paths
+        from checkout_preparation import archive_design, artifact_paths, verify_production_png
         order_id = prepared['order'] if prepared else f"{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
         timestamp = int(time.time())
         if prepared:
@@ -797,6 +797,7 @@ def create_order():
             upload_private_bytes(f'orders/{order_id}/print.png', print_raw)
             upload_private_bytes(f'orders/{order_id}/preview.png', mockup_raw)
             design_json = archive_design(sys.modules[__name__], original_design, order_id, model, style_id, source_paths)
+            verify_production_png(print_raw, design_json)
         order_payload = {
             'id': order_id,
             'customer_name': customer_name,

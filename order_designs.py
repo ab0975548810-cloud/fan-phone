@@ -29,6 +29,9 @@ def checkout_context(app, design, order_id, model, style_id, profile, paths):
     preview_path = design['production']['maskPath']
     if preview and preview != profile.get('print_line_img'):
         raw = public_image(app, preview)
+        if (frame := design['production'].get('filmFrame')):
+            from physical_film import validate_png
+            validate_png(raw, frame, preview=True)
         intended = f'orders/{order_id}/sources/preview-mask.png'
         preview_path = intended if app.USE_SUPABASE else intended.replace('/', '_')
         paths.append(preview_path)
@@ -305,20 +308,31 @@ def install(app):
         from print_center import _complete_model_style_profile
         from editable_stickers import public_image, VERSION
         from catalog_products import product_type
+        from physical_film import frame_for, validate_png
         shop=app.cloud_get_json('shop_data',app.DATA_FILE,app.DEFAULT_SHOP_DATA)
         model=next((m for m in shop['models'] if m['id']==order['model_id']),None)
         profile=_complete_model_style_profile(model or {},order['style_id'])
         if not profile:raise ValueError('目前商品缺少完整設定，無法建立獨立重製草稿')
         rows=store.rows(order_id)
         if rows and (len(rows)>1 or not rows[0]['document'].get('legacyOriginal')):raise ValueError('已有設計版本，請重新開啟，避免覆蓋其他店員工作')
-        mask=persist_asset(app,order_id,public_image(app,profile['print_line_img']))
-        preview=persist_asset(app,order_id,public_image(app,profile['preview_mask_img']))
+        frame=frame_for(profile) if product_type(model)=='camera_film' else None
+        mask_raw=public_image(app,profile['print_line_img'])
+        preview_raw=public_image(app,profile['preview_mask_img'])
+        if frame:
+            validate_png(mask_raw,frame)
+            validate_png(preview_raw,frame,preview=True)
+        mask=persist_asset(app,order_id,mask_raw)
+        preview=persist_asset(app,order_id,preview_raw)
         d={'version':'5.3.1','render_contract_version':VERSION,'orderDesignVersion':1,'objects':[],'background':'transparent',
            'modelId':order['model_id'],'styleId':order['style_id'],'logicalCanvas':{'width':round(float(profile['print_w'])*3),'height':round(float(profile['print_h'])*3)},
            'production':{'printW':float(profile['print_w']),'printH':float(profile['print_h']),'maskPath':mask},
            'fontHashes':{k:hashlib.sha256((ROOT/v).read_bytes()).hexdigest() for k,v in FONTS.items()},
            'editorContext':{'modelName':order.get('model_name'),'styleName':order.get('style_name'),'productType':product_type(model),'previewPath':preview,'printX':profile.get('print_x',0),'printY':profile.get('print_y',0),'printAngle':profile.get('print_angle',0)},
            'remakeNotice':'全新重製草稿，使用建立草稿時設定；不是舊訂單原圖層恢復'}
+        if frame:
+            width=int(frame['width']*3+.5)
+            d['logicalCanvas']={'width':width,'height':width*frame['height']/frame['width']}
+            d['production']['filmFrame']=frame
         check_restore(d)
         if not rows:
             original=store.append(order_id,0,{'legacyOriginal':True,'design_json':order.get('design_json'),'print_path':order.get('print_path'),'mockup_path':order.get('mockup_path')},actor(),'legacy-original')
@@ -340,6 +354,9 @@ def install(app):
             except ValueError:
                 # Prefer an exact existing PNG if historical recovery evidence
                 # was unavailable. Never replace a verified revision with it.
+                saved=order.get('design_json') or {}
+                if isinstance(saved,dict) and (saved.get('production') or {}).get('filmFrame'):
+                    raise
                 if order.get('print_path'):
                     from pixel_order_designs import png
                     try:png(read(app,order['print_path']),dpi=True)

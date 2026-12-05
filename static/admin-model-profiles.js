@@ -75,6 +75,7 @@
       print_w: value('model-profile-w'),
       print_h: value('model-profile-h'),
       print_angle: value('model-profile-angle', '0'),
+      film_bleed_mm: value('model-profile-film-bleed'),
     });
   }
 
@@ -108,6 +109,7 @@
       <div class="notice"><b>A5 Desktop 列印參數</b><br>X / Y 是治具定位，座標原點在治具右下角；W / H 是實際列印尺寸。A5 有效範圍為 200 × 230 mm。儲存後只同步此型號、此殼款啟用中的商品 SKU；不同顏色共用本設定。</div>
       <div class="row four"><div class="field"><label>定位 X mm</label><input id="model-profile-x" type="number" step="0.1" value="${esc(profile.print_x ?? 0)}"></div><div class="field"><label>定位 Y mm</label><input id="model-profile-y" type="number" step="0.1" value="${esc(profile.print_y ?? 0)}"></div><div class="field"><label>列印 W mm</label><input id="model-profile-w" type="number" step="0.1" min="0.001" value="${esc(profile.print_w ?? '')}"></div><div class="field"><label>列印 H mm</label><input id="model-profile-h" type="number" step="0.1" min="0.001" value="${esc(profile.print_h ?? '')}"></div></div>
       <div class="field"><label>角度（預設 0°）</label><input id="model-profile-angle" type="number" step="0.1" value="${esc(profile.print_angle ?? 0)}"></div>
+      ${film ? `<div class="field"><label for="model-profile-film-bleed">固定毫米出血（每邊 mm，留空沿用舊版）</label><input id="model-profile-film-bleed" type="number" step="0.01" min="0" value="${esc(profile.film_bleed_mm ?? '')}"><small>W / H、X / Y 以實物為準。預覽遮罩以實物尺寸匯出，打印線圖四邊各加出血。兩張 PNG 都須保留整頁透明區及 DPI。</small></div>` : ''}
     </div>`;
     host.querySelectorAll('[data-profile-style]').forEach(button => button.onclick = () => {
       const nextStyleId = button.dataset.profileStyle;
@@ -213,6 +215,12 @@
       print_h: Number(value('model-profile-h')),
       print_angle: Number(value('model-profile-angle', 0)) || 0,
     };
+    const bleed=value('model-profile-film-bleed').trim();
+    if(editingFilm()&&bleed!==''){
+      profile.film_bleed_mm=Number(bleed);
+      if(!Number.isFinite(profile.film_bleed_mm)||profile.film_bleed_mm<0||profile.print_angle!==0)
+        return notify('固定毫米底膜需要非負出血及 0° 治具定位');
+    }
     if (!name) return notify('請填型號名稱');
     if (!complete(profile)) return notify('請上傳此殼款的預覽遮罩、打印線圖，並確認列印 W / H 大於 0');
     const previous = editingModel || {};
