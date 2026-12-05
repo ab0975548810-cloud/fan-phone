@@ -4,6 +4,7 @@ import hmac
 import io
 import json
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -16,6 +17,32 @@ from object_storage import bucket as file_bucket
 MAX_FILE_BYTES = 24 * 1024 * 1024  # multipart fits the unchanged 36 MB Flask gate
 TTL = 24 * 3600
 PREFIX = 'design-temp'
+_cleanup_lock = threading.Lock()
+_last_cleanup = None
+
+
+def schedule_cleanup(app):
+    global _last_cleanup
+    now = time.monotonic()
+    if not _cleanup_lock.acquire(blocking=False):
+        return
+    if _last_cleanup is not None and now - _last_cleanup < 300:
+        _cleanup_lock.release()
+        return
+    _last_cleanup = now
+
+    def run():
+        try:
+            cleanup_expired(app)
+        except Exception:
+            app.app.logger.warning('temporary design source cleanup unavailable')
+        finally:
+            _cleanup_lock.release()
+
+    try:
+        threading.Thread(target=run, name='checkout-storage-cleanup', daemon=True).start()
+    except RuntimeError:
+        _cleanup_lock.release()
 
 
 def signer(app):
@@ -140,10 +167,18 @@ def release(app, design):
     if not configured(design):return
     try:items=list(nodes(design))
     except ValueError:return
+    paths = set()
     for item in items:
         if item.get('sourceRef'):
-            try:claims=receipt(app,item['sourceRef'],design.get('sourceCheckout'));app.delete_private_path(stored_path(app,claims))
+            try:claims=receipt(app,item['sourceRef'],design.get('sourceCheckout'));paths.add(stored_path(app,claims))
             except ValueError:pass  # Never delete a foreign or arbitrary client-supplied path.
+    if not paths:
+        return
+    if app.USE_SUPABASE:
+        try:file_bucket(app, private=True).remove(sorted(paths))
+        except Exception:app.app.logger.warning('temporary design source release deferred')
+    else:
+        for path in paths:app.delete_private_path(path)
 
 
 def identity(app, design):
@@ -186,10 +221,9 @@ def install(app):
             claims={'id':uuid.uuid4().hex,'owner':owner(app),'checkout':checkout_id,'expires':expires,
                     'sha256':hashlib.sha256(raw).hexdigest(),'width':width,'height':height,'bytes':len(raw)}
             path=stored_path(app,claims)
-            try:cleanup_expired(app)
-            except Exception:app.app.logger.warning('temporary design source cleanup unavailable')
             # Track planned path too, covering an upload committed but response lost.
             app.upload_private_bytes(f'{PREFIX}/{expires}/{claims["id"]}.png',raw)
+            schedule_cleanup(app)
             return app.no_cache_json({'status':'success','sourceRef':signer(app).dumps(claims),
                 'sha256':claims['sha256'],'width':width,'height':height,'bytes':len(raw),'expiresAt':expires})
         except ValueError as exc:

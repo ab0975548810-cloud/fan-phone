@@ -329,19 +329,24 @@ def snapshot(app, design, order_id, model, style_id, upload_paths):
     if pixels+mask_width*mask_height>MAX_SOURCE_PIXELS:
         raise ValueError('原始素材與生產遮罩總像素過多，請減少圖片')
     # Full preflight before promotion; no partial uploads when total guards fail.
-    for src,claim in list(seen.items()):
-            raw=read(app,stored_path(app,claim));size=image_bytes(raw)
-            if len(raw)!=claim['bytes'] or hashlib.sha256(raw).hexdigest()!=claim['sha256'] or size!=(claim['width'],claim['height']):raise ValueError('原始素材驗證失敗')
-            if design.get('layer_contract_version')=='multilayer-v1':
-                from multilayer_templates import verify_source
-                for source_item in nodes(design):
-                    if source_item.get('sourceRef')==src:verify_source(design,source_item,raw)
-            digest=hashlib.sha256(raw).hexdigest()
-            intended=f'orders/{order_id}/sources/{digest}.png'
-            path=intended if app.USE_SUPABASE else intended.replace('/','_')
-            if path not in upload_paths:
-                upload_paths.append(path);app.upload_private_bytes(intended,raw)
-            seen[src]=(path,size)
+    for src, claim in list(seen.items()):
+        raw = read(app, stored_path(app, claim))
+        digest = hashlib.sha256(raw).hexdigest()
+        if len(raw) != claim['bytes'] or digest != claim['sha256']:
+            raise ValueError('原始素材驗證失敗')
+        # The upload receipt records the dimensions of this exact validated PNG.
+        size = (claim['width'], claim['height'])
+        if design.get('layer_contract_version') == 'multilayer-v1':
+            from multilayer_templates import verify_source
+            for source_item in nodes(design):
+                if source_item.get('sourceRef') == src:
+                    verify_source(design, source_item, raw)
+        intended = f'orders/{order_id}/sources/{digest}.png'
+        path = intended if app.USE_SUPABASE else intended.replace('/', '_')
+        if path not in upload_paths:
+            upload_paths.append(path)
+            app.upload_private_bytes(intended, raw)
+        seen[src] = (path, size)
     for item in nodes(design):
         if item['type']!='image':continue
         src=item['sourceRef']

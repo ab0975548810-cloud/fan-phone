@@ -171,8 +171,9 @@ def _shop(app_module):
     return app_module.local_load_json(app_module.DATA_FILE, app_module.DEFAULT_SHOP_DATA)
 
 
-def _sync_skus(app_module, data):
-    shop = _shop(app_module)
+def _sync_skus(app_module, data, shop=None):
+    if shop is None:
+        shop = _shop(app_module)
     models = [m for m in (shop.get('models') or []) if m.get('status', True)]
     styles = [s for s in (shop.get('styles') or []) if s.get('status', True)]
     existing = {_sku_key(s['model_id'], s['style_id'], s.get('color')): s for s in data.get('skus') or []}
@@ -284,9 +285,9 @@ class Commerce:
                 return dict(status='success', added=added, total=len(data['skus']))
         raise CommerceError('BUSY', '商品規格同步忙碌，請重試')
 
-    def mutate(self, fn):
-        for _ in range(12):
-            data = self.read()
+    def mutate(self, fn, initial=None):
+        for attempt in range(12):
+            data = initial if attempt == 0 and initial is not None else self.read()
             result, order, action = fn(data)
             if self.store.commit(data['revision'], data, order, action):
                 return result
@@ -306,7 +307,7 @@ class Commerce:
             if prior:
                 return prior, None, ''
             color = str(getattr(g, '_bf_order_color', '') or '')
-            _sync_skus(self.app, data)
+            _sync_skus(self.app, data, getattr(g, 'commerce_shop', None))
             sku = next((s for s in data['skus'] if _sku_key(s['model_id'], s['style_id'], s['color']) ==
                         _sku_key(order['model_id'], order['style_id'], color)), None)
             if not sku or not sku['active']:
@@ -343,7 +344,7 @@ class Commerce:
                 **handoff, 'request_key': key,
             }
             return result, order, 'create'
-        return self.mutate(update)
+        return self.mutate(update, initial=getattr(g, 'checkout_commerce_state', None))
 
     def action(self, order_id, action, target, key=''):
         signature = [order_id, action, target]
@@ -532,18 +533,27 @@ def install(app_module):
         if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,100}', key):
             raise CommerceError('IDEMPOTENCY_REQUIRED', '請重新整理頁面後送單（缺少送單識別）', 400)
         from design_sources import identity, release
-        logical_req={k:v for k,v in req.items() if k!='idempotency_key'}
-        try:logical_req['design_json']=identity(app_module,req.get('design_json'))
+        from checkout_preparation import canonical_hash, catalog_stamp, load_ticket
+        logical_req={k:v for k,v in req.items() if k not in ('idempotency_key','prepared_checkout')}
+        prepared = None
+        try:
+            if 'prepared_checkout' in req:
+                prepared = load_ticket(app_module, req['prepared_checkout'], key)
+                if any(k in req for k in ('design_json','print_file','mockup_file')):
+                    raise ValueError('已準備的購物車不可更換生產檔案')
+                logical_req['prepared_artwork'] = prepared['artwork']
+            else:
+                logical_req['design_json']=identity(app_module,req.get('design_json'))
         except ValueError as exc:
             release(app_module,req.get('design_json'))
             raise CommerceError('BAD_SOURCE_REFERENCE',str(exc),400)
-        fingerprint = hashlib.sha256(json.dumps(logical_req,
-            ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        fingerprint = canonical_hash(logical_req)
         g.commerce_key, g.commerce_fingerprint = key, fingerprint
         # Color is saved inside the transaction, not by a post-response write.
         g.commerce_atomic = True
         try:
-            prior = commerce.replay(key, fingerprint)
+            state = commerce.read()
+            prior = commerce.replay(key, fingerprint, state)
             if prior:
                 return reply(prior)
             shop = _shop(app_module)
@@ -551,6 +561,15 @@ def install(app_module):
             model = next((m for m in shop['models'] if str(m['id']) == str(req.get('model_id'))), None)
             if not film_ready(model, style):
                 raise CommerceError('PRODUCT_NOT_CONFIGURED', '此商品尚未完成獨立商品與生產設定，請聯絡店家', 400)
+            if prepared:
+                if not model or not style or not model.get('status', True) or not style.get('status', True) or (
+                    prepared['model'] != model['id'] or prepared['style'] != style['id']
+                    or prepared['catalog'] != catalog_stamp(model, style)
+                ):
+                    raise CommerceError('PREPARATION_CHANGED', '商品或價格已更新，請返回購物車確認', 400)
+                if prepared['expires'] <= time.time():
+                    raise CommerceError('PREPARATION_EXPIRED', '購物車的生產檔案準備已過期，請重試', 400)
+                g.prepared_checkout = prepared
             if style:
                 allowed = _allowed_colors(style, str(req.get('model_id')))
                 color = str(req.get('color_name') or '').strip()
@@ -560,6 +579,7 @@ def install(app_module):
                     raise CommerceError('COLOR_NOT_AVAILABLE', '請重新選擇手機殼顏色', 400)
                 g._bf_order_color = color
             g.commerce_shop = shop
+            g.checkout_commerce_state = state
             return original()
         except CommerceError:
             raise

@@ -4,8 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover,user-scalable=no">
 <title>本福丸訂製｜客製手機殼 DIY</title>
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/fabric.js/5.3.1/fabric.min.js"></script>
+<script src="/static/vendor/fabric-5.3.1.min.js"></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" media="print" onload="this.media='all'">
 <style>
 @font-face{font-family:"jf-openhuninn";src:url("/static/fonts/jf-openhuninn-2.1.ttf?v=2.1") format("truetype");font-style:normal;font-weight:400;font-display:block}
 :root{
@@ -262,21 +262,34 @@ else setTimeout(initializeFront,0);
 window.addEventListener('pageshow',()=>{if(!frontInitialized)initializeFront();else if(catalogState==='error')loadAll().catch(e=>console.warn('catalog',e));else renderModels()});
 window.addEventListener('popstate',e=>showPage(e.state?.page||HASH_PAGE[(location.hash||'#home').slice(1)]||'page-home'));
 
+const editorLibraries=new Map();
+function loadEditorLibrary(name){
+  if(editorLibraries.has(name))return editorLibraries.get(name);
+  const pending=fetch('/api/'+name,{cache:'no-store'}).then(async response=>{
+    if(!response.ok)throw Error('HTTP '+response.status);
+    const result=await response.json();
+    if(name==='assets')assetsData=result.data||result;
+    else templatesData=result.data||result;
+  }).catch(error=>{editorLibraries.delete(name);throw error;});
+  editorLibraries.set(name,pending);
+  return pending;
+}
+function loadEditorLibraries(){
+  return Promise.allSettled(['assets','templates'].map(loadEditorLibrary));
+}
 async function loadAll(){
   if(catalogRequest)return catalogRequest;
   catalogState='loading';renderModels();
-  const endpoints=[['/api/shop_data','shop'],['/api/assets','assets'],['/api/templates','templates']];
+  void loadEditorLibraries();
   catalogRequest=(async()=>{
-  const results=await Promise.allSettled(endpoints.map(([url],index)=>fetch(url,{cache:'no-store'}).then(async r=>{
-    if(!r.ok)throw Error('HTTP '+r.status);const j=await r.json();
-    if(index===0){const data=j.data||j;if(!Array.isArray(data.models)||!Array.isArray(data.styles)||!Array.isArray(data.brands))throw Error('Invalid catalog');
+    try{
+      const response=await fetch('/api/shop_data',{cache:'no-store'});
+      if(!response.ok)throw Error('HTTP '+response.status);
+      const result=await response.json(),data=result.data||result;
+      if(!Array.isArray(data.models)||!Array.isArray(data.styles)||!Array.isArray(data.brands))throw Error('Invalid catalog');
       shopData=data;catalogState='ready';if(!(data.brands||[]).includes(activeBrand))activeBrand=data.brands[0]||null;
-      renderBrands();renderModels();renderStyles();}
-    return j;
-  })));
-  if(results[1].status==='fulfilled')assetsData=results[1].value.data||results[1].value||assetsData;
-  if(results[2].status==='fulfilled')templatesData=results[2].value.data||results[2].value||templatesData;
-  if(results[0].status==='rejected'){catalogState='error';renderModels();throw results[0].reason;}
+      renderBrands();renderModels();renderStyles();
+    }catch(error){catalogState='error';renderModels();throw error;}
   })();
   try{return await catalogRequest}finally{catalogRequest=null}
 }
@@ -350,12 +363,20 @@ function selectModel(m){ctx.modelId=m.id;ctx.modelName=m.name;ctx.styleId=null;c
 function renderStyles(){const box=$('style-grid');if(!box)return;box.innerHTML='';const model=(shopData.models||[]).find(m=>m.id===ctx.modelId);const styles=window.BenfuwanModelProfile?.availableStyles(model)||[];if(!styles.some(s=>s.id===ctx.styleId))$('style-next').disabled=true;if(model&&!styles.length)box.textContent='此型號目前沒有可選購的殼款';styles.forEach(s=>{const card=document.createElement('div');card.dataset.styleId=s.id;card.className='card style-card'+(ctx.styleId===s.id?' selected':'');let visual=s.mask_img?`<img src="${attr(s.mask_img)}" onerror="this.style.display='none';this.nextElementSibling.style.display='grid'"><div class="style-placeholder" style="display:none"><i class="fa-regular fa-mobile-screen"></i></div>`:`<div class="style-placeholder"><i class="fa-regular fa-mobile-screen"></i></div>`;card.innerHTML=`<div class="preview">${visual}</div><div class="style-name">${escapeHtml(s.name)}</div><div class="price">NT$ ${parseInt(s.price)||390}</div>${ctx.styleId===s.id?'<div class="selected-badge"><i class="fa-solid fa-check"></i></div>':''}`;card.onclick=()=>selectStyle(s);box.appendChild(card)})}
 function selectStyle(s){ctx.styleId=s.id;ctx.styleName=s.name;ctx.price=parseInt(s.price)||390;const m=(shopData.models||[]).find(x=>x.id===ctx.modelId)||{};ctx.maskUrl=m.preview_mask_img||m.mask_img||s.mask_img||'';ctx.printLineUrl=m.print_line_img||m.line_img||s.line_img||'';ctx.printX=num(m.print_x??s.print_x,0);ctx.printY=num(m.print_y??s.print_y,0);ctx.printW=num(m.print_w??s.print_w,80);ctx.printH=num(m.print_h??s.print_h,160);ctx.mockupBase64=null;ctx.printBase64=null;editorHasSession=false;$('style-next').disabled=false;renderStyles()}
 
-function openTemplatesFromStyle(){templateEntry='style';selectedTpl=null;$('tpl-next').disabled=true;renderTplCats();renderTemplates();navigate('page-template')}
+function openTemplatesFromStyle(){templateEntry='style';selectedTpl=null;$('tpl-next').disabled=true;navigate('page-template');loadTemplatePicker()}
 function renderTplCats(){const box=$('tpl-cats');if(!box)return;const cats=['全部',...(templatesData.categories||[]).filter(c=>c&&c!=='全部')];box.innerHTML='';cats.forEach((c,i)=>{const b=document.createElement('button');b.className='pill'+(i===0?' active':'');b.textContent=c;b.onclick=()=>{box.querySelectorAll('.pill').forEach(x=>x.classList.remove('active'));b.classList.add('active');renderTemplates(c)};box.appendChild(b)})}
 function renderTemplates(cat='全部'){const box=$('tpl-grid');if(!box)return;let list=(templatesData.templates||[]).filter(t=>t.model_id===ctx.modelId&&(!t.case_style_id||t.case_style_id===ctx.styleId));if(cat!=='全部')list=list.filter(t=>(t.category||'全部')===cat);box.innerHTML='';if(!list.length){box.innerHTML='<div class="tpl-empty">這個型號目前還沒有模板。<br>可以按「跳過」直接自由設計 ♡</div>';return}list.forEach(t=>{const c=document.createElement('div');c.className='card tpl-card'+(selectedTpl?.id===t.id?' selected':'');c.innerHTML=`<img src="${attr(t.thumb_url||'')}" alt=""><div class="name">${escapeHtml(t.name||'模板')}</div>`;c.onclick=()=>{selectedTpl=t;$('tpl-next').disabled=false;renderTemplates(cat)};box.appendChild(c)})}
 function skipTemplate(){if(templateEntry==='editor'){navBack();return}startEditor(false)}
 function applySelectedTemplate(){if(!selectedTpl)return;if(templateEntry==='editor'){const hasUserObjects=canvas&&canvas.getObjects().some(o=>!['guide','slot-guide','template-bg'].includes(o.role));if(hasUserObjects&&!confirm('套用新模板會取代目前畫布內容，確定要繼續嗎？'))return;applyTemplate(selectedTpl,()=>navBack());return}startEditor(true)}
-function openTemplatesInEditor(){templateEntry='editor';selectedTpl=null;renderTplCats();renderTemplates();$('tpl-next').disabled=true;navigate('page-template')}
+function openTemplatesInEditor(){templateEntry='editor';selectedTpl=null;$('tpl-next').disabled=true;navigate('page-template');loadTemplatePicker()}
+function loadTemplatePicker(){
+  renderTplCats();renderTemplates();
+  const grid=$('tpl-grid');
+  if(!(templatesData.templates||[]).length)grid.textContent='正在載入模板…';
+  loadEditorLibrary('templates').then(()=>{
+    if($('page-template').classList.contains('active')){renderTplCats();renderTemplates();}
+  }).catch(()=>{if($('page-template').classList.contains('active')){renderTemplates();toast('模板載入失敗，請重新開啟');}});
+}
 
 function startEditor(applyTemplateNow){$('editor-model').textContent=ctx.modelName||'';$('editor-style').textContent=ctx.styleName||'';navigate('page-editor');if(!editorHasSession){initCanvas();editorHasSession=true}if(applyTemplateNow&&selectedTpl)applyTemplate(selectedTpl)}
 function initCanvas(){
@@ -438,7 +459,16 @@ function blobToDataURL(blob){return new Promise((resolve,reject)=>{const r=new F
 async function applyRemovedBackgroundBlob(old,blob,fromCache=false){const src=await blobToDataURL(blob);await new Promise((resolve,reject)=>fabric.Image.fromURL(src,img=>{try{const index=canvas.getObjects().indexOf(old),displayW=(old.width||1)*(old.scaleX||1),displayH=(old.height||1)*(old.scaleY||1);img.set({left:old.left,top:old.top,originX:old.originX||'center',originY:old.originY||'center',scaleX:displayW/(img.width||1),scaleY:displayH/(img.height||1),angle:old.angle||0,flipX:!!old.flipX,flipY:!!old.flipY,opacity:old.opacity??1,role:old.role,slotId:old.slotId,slotMeta:old.slotMeta,originalName:old.originalName,aiBackgroundRemoved:true,aiCacheHit:!!fromCache,clipPath:old.clipPath});styleEditableObject(img);canvas.remove(old);canvas.insertAt(img,Math.max(0,index),false);canvas.setActiveObject(img);canvas.renderAll();recordHistory();renderLayerList();resolve()}catch(e){reject(e)}},{crossOrigin:'anonymous'}))}
 async function removeBackgroundForActive(){const old=canvas?.getActiveObject();if(!old||old.type!=='image'||!['photo','slot-photo'].includes(old.role)){toast('請先選取一張照片');return}if(old.aiBackgroundRemoved){toast('這張照片已經去背完成 ♡');return}const btn=$('ai-remove-btn');if(btn){btn.disabled=true;btn.textContent='AI 去背處理中...'}setBusy(true,'本福丸 AI 正在去背...');try{const blob=await fabricImageBlob(old,1600),hash=await blobSha256(blob),cached=await aiCacheGet(hash);if(cached instanceof Blob){await applyRemovedBackgroundBlob(old,cached,true);closeSheets();toast('AI 去背完成（使用快取）♡');return}const fd=new FormData();fd.append('image',blob,(old.originalName||'photo')+'.jpg');const r=await fetch('/api/ai/remove-background',{method:'POST',body:fd,cache:'no-store'});if(!r.ok){let msg='AI 去背失敗';try{const j=await r.json();msg=j.msg||msg}catch(e){}throw new Error(msg)}const out=await r.blob();if(!out.size)throw new Error('AI 沒有回傳圖片');await aiCacheSet(hash,out);await applyRemovedBackgroundBlob(old,out,false);closeSheets();toast('AI 去背完成 ♡')}catch(e){console.error(e);toast(e.message||'AI 去背服務目前無法使用')}finally{setBusy(false);if(btn){btn.disabled=false;btn.textContent='AI 去背選取圖片'}}}
 
-function openStickerSheet(){renderStickerCats();renderStickers('全部');openSheet('sheet-sticker')}
+function openStickerSheet(){
+  renderStickerCats();renderStickers('全部');openSheet('sheet-sticker');
+  loadEditorLibrary('assets').then(()=>{
+    if(!$('sheet-sticker').classList.contains('show'))return;
+    const category=$('sticker-cats').querySelector('.active')?.textContent||'全部';
+    renderStickerCats();
+    const tab=[...$('sticker-cats').querySelectorAll('.pill')].find(pill=>pill.textContent===category);
+    if(tab)tab.click();else renderStickers('全部');
+  }).catch(()=>{if($('sheet-sticker').classList.contains('show'))toast('貼紙庫載入失敗，請重新開啟');});
+}
 function stickerCategories(){const cats=new Set(['全部']);(assetsData.categories||[]).forEach(c=>c&&cats.add(c));builtInStickers.forEach(s=>cats.add(s.c));return [...cats]}
 function renderStickerCats(){const box=$('sticker-cats');box.innerHTML='';stickerCategories().forEach((c,i)=>{const b=document.createElement('button');b.className='pill'+(i===0?' active':'');b.textContent=c;b.onclick=()=>{box.querySelectorAll('.pill').forEach(x=>x.classList.remove('active'));b.classList.add('active');renderStickers(c)};box.appendChild(b)})}
 function renderStickers(cat){const box=$('sticker-grid');box.innerHTML='';(assetsData.stickers||[]).filter(s=>cat==='全部'||(s.category||'全部')===cat).forEach(s=>{const d=document.createElement('button');d.className='sticker-item';d.innerHTML=`<img src="${attr(s.url)}" alt="" loading="lazy" decoding="async">`;d.onclick=()=>addStickerImage(s.url,d);box.appendChild(d)});builtInStickers.filter(s=>cat==='全部'||s.c===cat).forEach(s=>{const d=document.createElement('button');d.className='sticker-item';d.textContent=s.v;d.onclick=()=>addEmojiSticker(s.v);box.appendChild(d)})}
@@ -502,7 +532,7 @@ function renderCart(){const empty=!cartItem;$('cart-empty')?.classList.toggle('s
 function goCheckoutFromCart(){if(!cartItem){renderCart();toast('購物車目前是空的');return}renderCart();navigate('page-checkout')}
 async function changeQty(delta){if(!cartItem)return;cartItem.quantity=Math.max(1,Math.min(99,(cartItem.quantity||1)+delta));ctx.quantity=cartItem.quantity;await idbSet('cart',cartItem);updateCartBadge();renderCart()}
 async function choosePayment(btn){document.querySelectorAll('.pay-option').forEach(x=>x.classList.remove('active'));btn.classList.add('active');ctx.payment=btn.dataset.pay||'現金';if(cartItem){cartItem.payment=ctx.payment;await idbSet('cart',cartItem)}}
-async function submitOrder(){const surname=$('form-surname').value.trim(),title=$('form-title').value;if(!surname){toast('請填寫貴姓');return}if(!cartItem)cartItem=await idbGet('cart');if(!cartItem||!cartItem.printBase64){toast('購物車沒有設計，請返回重新加入');return}if(!cartItem.orderKey){cartItem.orderKey=crypto.randomUUID();await idbSet('cart',cartItem)}const savedOrderCart=await idbGet('cart');if(savedOrderCart?.orderKey!==cartItem.orderKey){toast('無法保存送單識別，請允許網站儲存資料後再試');return}const customerName=surname+title,item=cartItem,p=parseInt(item.price)||390,q=Math.max(1,item.quantity||1),total=p*q;const btn=$('submit-order');btn.disabled=true;btn.textContent='訂單處理中...';setBusy(true,'正在建立訂單...');try{const r=await fetch('/api/create_order',{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify({idempotency_key:item.orderKey,print_file:item.printBase64,mockup_file:item.mockupBase64||item.printBase64,model_id:item.modelId,style_id:item.styleId,model_name:item.modelName,style_name:item.styleName,quantity:q,customer_name:customerName,payment_method:item.payment||ctx.payment||'現金',design_json:item.designJson})});let j={};try{j=await r.json()}catch(e){}if(!r.ok||j.status!=='success')throw new Error(j.msg||`送單失敗 HTTP ${r.status}`);$('success-id').textContent=j.order_id;$('success-name').textContent=customerName;$('success-pay').textContent=item.payment||ctx.payment||'現金';$('success-total').textContent='NT$ '+Number(j.total||total).toLocaleString();cartItem=null;await idbDel('cart');updateCartBadge();history.pushState({page:'page-success'},'',location.pathname+'#success');showPage('page-success')}catch(e){console.error(e);toast('送單失敗：'+e.message)}finally{setBusy(false);btn.disabled=false;btn.textContent='確認下單'}}
+async function submitOrder(){const surname=$('form-surname').value.trim(),title=$('form-title').value;if(!surname){toast('請填寫貴姓');return}if(!cartItem)cartItem=await idbGet('cart');if(!cartItem||!cartItem.printBase64){toast('購物車沒有設計，請返回重新加入');return}if(!cartItem.orderKey){cartItem.orderKey=crypto.randomUUID();await idbSet('cart',cartItem)}const savedOrderCart=await idbGet('cart');if(savedOrderCart?.orderKey!==cartItem.orderKey){toast('無法保存送單識別，請允許網站儲存資料後再試');return}const customerName=surname+title,item=cartItem,p=parseInt(item.price)||390,q=Math.max(1,item.quantity||1),total=p*q;const btn=$('submit-order');btn.disabled=true;btn.textContent='訂單處理中...';setBusy(true,'正在建立訂單...');try{const r=await fetch('/api/create_order',{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify({idempotency_key:item.orderKey,...(item.checkoutMode==='prepared'?{prepared_checkout:item.checkoutStage.ticket}:{print_file:item.printBase64,mockup_file:item.mockupBase64||item.printBase64,design_json:item.designJson}),model_id:item.modelId,style_id:item.styleId,model_name:item.modelName,style_name:item.styleName,quantity:q,customer_name:customerName,payment_method:item.payment||ctx.payment||'現金'})});let j={};try{j=await r.json()}catch(e){}if(['PREPARATION_CHANGED','PREPARATION_EXPIRED'].includes(j.code))window.BenfuwanOrderPayload?.invalidateCheckout(item);if(!r.ok||j.status!=='success')throw new Error(j.msg||`送單失敗 HTTP ${r.status}`);$('success-id').textContent=j.order_id;$('success-name').textContent=customerName;$('success-pay').textContent=item.payment||ctx.payment||'現金';$('success-total').textContent='NT$ '+Number(j.total||total).toLocaleString();cartItem=null;await idbDel('cart');updateCartBadge();history.pushState({page:'page-success'},'',location.pathname+'#success');showPage('page-success')}catch(e){console.error(e);toast('送單失敗：'+e.message)}finally{setBusy(false);btn.disabled=false;btn.textContent='確認下單'}}
 
 function num(v,fallback){const n=parseFloat(v);return Number.isFinite(n)?n:fallback}function normalizeHex(v,fallback){return typeof v==='string'&&/^#[0-9a-f]{6}$/i.test(v)?v:fallback}function escapeHtml(v){return String(v??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]))}function attr(v){return escapeHtml(v)}
 </script>

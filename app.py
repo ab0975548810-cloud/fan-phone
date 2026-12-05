@@ -755,6 +755,7 @@ def create_order():
     order_id = None
     db_write_started = False
     db_write_uncertain = False
+    prepared = getattr(g, 'prepared_checkout', None)
     try:
         data = request.get_json(silent=True) or {}
         original_design = data.get('design_json')
@@ -781,31 +782,21 @@ def create_order():
         if payment_method not in ('現金', 'LINE Pay'):
             raise ValueError('付款方式錯誤')
 
-        print_raw = decode_png_data_url(data.get('print_file'))
-        mockup_raw = decode_png_data_url(data.get('mockup_file'))
-        order_id = f"{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
+        from checkout_preparation import archive_design, artifact_paths
+        order_id = prepared['order'] if prepared else f"{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
         timestamp = int(time.time())
-
-        # Durable rollback intent exists before image writes. Unknown DB commits
-        # are checked before cleanup and retried later, never deleting a live order.
-        from design_sources import cleanup_plan
-        cleanup_record = cleanup_plan(sys.modules[__name__], order_id)
-
-        print_store_path = f'orders/{order_id}/print.png'
-        mockup_store_path = f'orders/{order_id}/preview.png'
-        print_path = print_store_path if USE_SUPABASE else print_store_path.replace('/', '_')
-        mockup_path = mockup_store_path if USE_SUPABASE else mockup_store_path.replace('/', '_')
-        upload_private_bytes(print_store_path, print_raw)
-        upload_private_bytes(mockup_store_path, mockup_raw)
-
-        design_json = data.get('design_json')
-        from editable_stickers import configured as editable_contract, snapshot as snapshot_editable, nodes as design_nodes
-        if editable_contract(design_json):
-            design_json = snapshot_editable(sys.modules[__name__], design_json, order_id, model, style_id, source_paths)
-        elif isinstance(design_json, dict) and design_json.get('render_contract_version'):
-            raise ValueError('不支援此生產結構版本')
-        elif isinstance(design_json, dict) and isinstance(design_json.get('objects'), list) and any(str(o.get('role') or '').startswith('editable-sticker-') for o in design_nodes(design_json)):
-            raise ValueError('文字貼紙缺少新版生產結構，不可降級送印')
+        if prepared:
+            print_path, mockup_path = artifact_paths(sys.modules[__name__], order_id)
+            design_json = prepared['design']
+        else:
+            print_raw = decode_png_data_url(data.get('print_file'))
+            mockup_raw = decode_png_data_url(data.get('mockup_file'))
+            from design_sources import cleanup_plan
+            cleanup_record = cleanup_plan(sys.modules[__name__], order_id)
+            print_path, mockup_path = artifact_paths(sys.modules[__name__], order_id)
+            upload_private_bytes(f'orders/{order_id}/print.png', print_raw)
+            upload_private_bytes(f'orders/{order_id}/preview.png', mockup_raw)
+            design_json = archive_design(sys.modules[__name__], original_design, order_id, model, style_id, source_paths)
         order_payload = {
             'id': order_id,
             'customer_name': customer_name,
@@ -830,7 +821,7 @@ def create_order():
             db_write_started = USE_SUPABASE
             result = commerce.create(order_payload)
             committed = result['order_id'] == order_id
-            if result['order_id'] != order_id:
+            if not prepared and result['order_id'] != order_id:
                 delete_private_path(print_path)
                 delete_private_path(mockup_path)
                 for source_path in source_paths:
@@ -874,7 +865,7 @@ def create_order():
         app.logger.exception('create_order error')
         return no_cache_json({'status':'error','msg':f'訂單建立失敗：{exc}'}, 500)
     finally:
-        if not committed:
+        if not prepared and not committed:
             try:
                 from design_sources import existing_order
                 found = existing_order(sys.modules[__name__],order_id) if order_id else None
@@ -889,9 +880,10 @@ def create_order():
                     if cleaned:delete_private_path(cleanup_record)
             except Exception:
                 app.logger.warning('order cleanup deferred until commit status can be verified')
-        if committed:delete_private_path(cleanup_record)
-        from design_sources import release
-        release(sys.modules[__name__], original_design)
+        if committed and cleanup_record:delete_private_path(cleanup_record)
+        if 'commerce' not in globals():
+            from design_sources import release
+            release(sys.modules[__name__], original_design)
 
 
 @app.route('/api/admin/get_orders', methods=['GET'])
@@ -1258,6 +1250,8 @@ from editable_sticker_admin import install as install_editable_sticker_admin
 install_editable_sticker_admin(sys.modules[__name__])
 from design_sources import install as install_design_sources
 install_design_sources(sys.modules[__name__])
+from checkout_preparation import install as install_checkout_preparation
+install_checkout_preparation(sys.modules[__name__])
 from order_designs import install as install_order_designs
 install_order_designs(sys.modules[__name__])
 from multilayer_templates import install as install_multilayer_templates

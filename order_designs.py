@@ -27,7 +27,7 @@ def checkout_context(app, design, order_id, model, style_id, profile, paths):
     validate_sources(design)
     preview = profile.get('preview_mask_img') or model.get('preview_mask_img')
     preview_path = design['production']['maskPath']
-    if preview:
+    if preview and preview != profile.get('print_line_img'):
         raw = public_image(app, preview)
         intended = f'orders/{order_id}/sources/preview-mask.png'
         preview_path = intended if app.USE_SUPABASE else intended.replace('/', '_')
