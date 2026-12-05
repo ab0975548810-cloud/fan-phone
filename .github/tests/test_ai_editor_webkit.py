@@ -1351,6 +1351,7 @@ def checkout_test(browser, base):
     }""")
     page.wait_for_timeout(100)
     assert sent == [], sent
+    assert page.evaluate("async()=>!(await idbGet('cart')).orderKey")
     print('FRONT_SUBMIT_REJECTS_NON_HQ_CART_OK')
     page.evaluate("""async () => {
       const c=document.createElement('canvas');c.width=2;c.height=2;

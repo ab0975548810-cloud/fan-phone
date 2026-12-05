@@ -143,10 +143,13 @@
     }finally{setBusy(false)}
   };
 
+  function isReadyCart(item){
+    return Boolean(item?.printBase64&&Math.abs(Number(item.productionMeta?.ppm)-PPM)<=0.0001);
+  }
+
   window.submitOrder=async function(){
     if(!cartItem)cartItem=await idbGet('cart');
-    const meta=cartItem&&cartItem.productionMeta;
-    if(!cartItem?.printBase64||!meta||Math.abs(Number(meta.ppm)-PPM)>0.0001){
+    if(!isReadyCart(cartItem)){
       toast('購物車內的生產圖不是 720 DPI 高清版本，請返回設計並重新加入購物車。');
       return;
     }
@@ -158,6 +161,7 @@
     DPI:720,
     pixelsForMm,
     createGate,
+    isReadyCart,
     begin:(context,work)=>gate.begin(context,work),
     whenReady:context=>requireReady(context),
     state:()=>gate.state()

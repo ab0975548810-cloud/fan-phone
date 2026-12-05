@@ -150,7 +150,7 @@
     return entry.promise;
   }
   function warmCheckout(item){
-    if(item?.printBase64&&!isLegacy(item))void prepareCheckout(item).catch(()=>{});
+    if(window.BenfuwanProductionHQ.isReadyCart(item)&&!isLegacy(item))void prepareCheckout(item).catch(()=>{});
   }
   async function invalidateCheckout(item){
     delete item.checkoutStage;
@@ -166,7 +166,8 @@
       try{
         item=cartItem||await idbGet('cart');original=item?.designJson;
         if(item)cartItem=item;
-        if(item?.printBase64&&!isLegacy(item)){
+        if(!window.BenfuwanProductionHQ.isReadyCart(item))return await baseSubmit.apply(this,arguments);
+        if(!isLegacy(item)){
           const stage=await prepareCheckout(item);
           if(cartItem!==item||(item.orderKey&&item.orderKey!==stage.key))throw Error('購物車已變更，請重新確認');
           item.checkoutStage=stage;item.checkoutMode='prepared';item.orderKey=stage.key;
