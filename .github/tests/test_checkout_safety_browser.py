@@ -61,6 +61,10 @@ def run():
                                                   has_touch=True, is_mobile=True)
                     page = context.new_page()
                     requests, responses, status_checks = [], [], []
+                    preparation = []
+                    page.on('response', lambda response: preparation.append(response.status)
+                            if response.url.endswith('/api/checkout-preparation') and response.request.method == 'POST'
+                            else None)
                     lose_first = name == 'editable-text'
                     not_received = name == 'not-received'
 
@@ -106,7 +110,19 @@ def run():
                           await idbSet('cart',cartItem);goCheckoutFromCart();
                         }''', dict(model=fx.model, style=fx.style, artwork=artwork, design=design, keepSource=lose_first))
                         page.locator('#form-surname').fill('回歸')
-                        page.locator('#submit-order').click()
+                        if name == 'photo-sticker-text':
+                            if not preparation:
+                                with page.expect_response(lambda r: r.url.endswith('/api/checkout-preparation') and r.request.method == 'POST'):
+                                    page.evaluate("() => renderCart()")
+                            assert app.commerce.read()['order_finance'] == before['order_finance']
+                            assert not requests
+                        feedback = page.locator('#submit-order').evaluate('''button => {
+                          button.click();
+                          return [button.disabled, button.getAttribute('aria-busy'),
+                            document.getElementById('busy-overlay').classList.contains('show'),
+                            document.getElementById('page-success').classList.contains('active')];
+                        }''')
+                        assert feedback == [True, 'true', True, False], (name, feedback)
                         if lose_first or not_received:
                             page.wait_for_function("() => document.getElementById('toast').textContent.includes('送單失敗') && !document.getElementById('submit-order').disabled")
                             with page.expect_response(lambda r: r.url == origin + '/api/health'):
@@ -118,6 +134,9 @@ def run():
                         page.wait_for_function("() => document.getElementById('page-success').classList.contains('active')")
                         order_id = page.locator('#success-id').inner_text()
                         assert len(requests) == (2 if not_received else 1), (name, len(requests))
+                        assert preparation == [200], (name, preparation)
+                        assert all('prepared_checkout' in body and 'print_file' not in body and 'design_json' not in body
+                                   for body in requests), name
                         if lose_first:
                             assert status_checks == [requests[0]['idempotency_key']]
                             assert responses[0]['order_id'] == order_id

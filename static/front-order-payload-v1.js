@@ -108,6 +108,55 @@
   }
 
   const baseSubmit=window.submitOrder;
+  const prepared=new WeakMap(), drafts=new Map(), CACHE_KEY='checkout-preparation';
+  const revisionKey=item=>item.draftKey&&item.draftRevision?JSON.stringify([item.draftKey,item.draftRevision]):null;
+  const fresh=stage=>stage?.expiresAt*1000>Date.now()+15000;
+  function isLegacy(item){return Boolean(item?.orderKey&&!item.checkoutMode);}
+  function prepareCheckout(item){
+    if(fresh(item.checkoutStage))return Promise.resolve(item.checkoutStage);
+    const revision=revisionKey(item), cache=revision?drafts:prepared, id=revision||item;
+    const previous=cache.get(id);
+    if(previous&&(!item.orderKey||item.orderKey===previous.key)&&(!previous.expiresAt||fresh(previous)))return previous.promise;
+    const entry={key:item.orderKey||crypto.randomUUID()};
+    entry.promise=(async()=>{
+      if(revision){
+        const saved=await idbGet(CACHE_KEY);
+        if(saved?.revision===revision&&fresh(saved.stage)&&(!item.orderKey||item.orderKey===saved.stage.key)){
+          entry.key=saved.stage.key;entry.expiresAt=saved.stage.expiresAt;
+          return saved.stage;
+        }
+      }
+      let design=item.designJson;
+      if(design?.render_contract_version==='editable-text-v1')design=await BenfuwanDesignSources.prepare(design);
+      try{
+        const body=JSON.stringify({idempotency_key:entry.key,model_id:item.modelId,style_id:item.styleId,
+          print_file:item.printBase64,mockup_file:item.mockupBase64||item.printBase64,design_json:compactDesign(design)});
+        if(body.length>36*1024*1024)throw Error('生產圖與預覽總容量過大，請減少圖片；原圖不會被壓縮');
+        const response=await fetch('/api/checkout-preparation',{method:'POST',cache:'no-store',
+          headers:{'Content-Type':'application/json'},body});
+        const result=await response.json();
+        if(!response.ok||result.status!=='success')throw Error(result.msg||'購物車檔案無法準備，請重試');
+        entry.expiresAt=result.expiresAt;
+        const stage={key:entry.key,ticket:result.ticket,expiresAt:result.expiresAt};
+        if(revision)void idbSet(CACHE_KEY,{revision,stage});
+        return stage;
+      }catch(error){
+        if(design?.sourceCheckout)await BenfuwanDesignSources.release(design);
+        throw error;
+      }
+    })().catch(error=>{if(cache.get(id)===entry)cache.delete(id);throw error;});
+    cache.set(id,entry);
+    if(drafts.size>4)drafts.delete(drafts.keys().next().value);
+    return entry.promise;
+  }
+  function warmCheckout(item){
+    if(window.BenfuwanProductionHQ.isReadyCart(item)&&!isLegacy(item))void prepareCheckout(item).catch(()=>{});
+  }
+  async function invalidateCheckout(item){
+    delete item.checkoutStage;
+    prepared.delete(item);drafts.delete(revisionKey(item));
+    await Promise.all([idbDel(CACHE_KEY),idbSet('cart',item)]);
+  }
   let preparing=false;
   if(typeof baseSubmit==='function'&&!baseSubmit.__bfPayloadWrapped){
     const wrapped=async function(){
@@ -117,6 +166,14 @@
       try{
         item=cartItem||await idbGet('cart');original=item?.designJson;
         if(item)cartItem=item;
+        if(!window.BenfuwanProductionHQ.isReadyCart(item))return await baseSubmit.apply(this,arguments);
+        if(!isLegacy(item)){
+          const stage=await prepareCheckout(item);
+          if(cartItem!==item||(item.orderKey&&item.orderKey!==stage.key))throw Error('購物車已變更，請重新確認');
+          item.checkoutStage=stage;item.checkoutMode='prepared';item.orderKey=stage.key;
+          await idbSet('cart',item);
+          return await baseSubmit.apply(this,arguments);
+        }
         if(original?.render_contract_version==='editable-text-v1'&&!item.orderKey){item.orderKey=crypto.randomUUID();await idbSet('cart',item);}
         await compactCartBeforeSubmit();submitted=item?.designJson;
         return await baseSubmit.apply(this,arguments);
@@ -132,6 +189,6 @@
     window.submitOrder=wrapped;
   }
 
-  window.BenfuwanOrderPayload={version:'1.0-compact-design',compactDesign,designBytes};
+  window.BenfuwanOrderPayload={version:'1.0-compact-design',compactDesign,designBytes,warmCheckout,invalidateCheckout};
   console.info('[ORDER] compact design payload enabled');
 })();

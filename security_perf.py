@@ -173,7 +173,7 @@ def install(app_module):
                 return hit
 
         if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
-            protected = path in ('/login', '/logout', '/api/create_order', '/api/ai/remove-background') or path.startswith('/api/admin/') or path.startswith('/api/auth/passkey/')
+            protected = path in ('/login', '/logout', '/api/create_order', '/api/checkout-preparation', '/api/ai/remove-background') or path.startswith('/api/admin/') or path.startswith('/api/auth/passkey/')
             if protected and not _same_origin():
                 return jsonify({'status': 'error', 'code': 'BAD_ORIGIN', 'msg': '來源驗證失敗，請重新開啟網站後再試'}), 403
 

@@ -5,7 +5,7 @@
   const drafts = window.BenfuwanDesignDraft;
   const prefix = 'saved-cart:';
   const summaries = 'cart-summary:';
-  let saving = false;
+  let saving = false, checkoutPending = false;
   const same = (a,b) => (!a && !b) || (!!a && !!b && a.draftKey === b.draftKey &&
     a.draftRevision === b.draftRevision && a.orderKey === b.orderKey &&
     a.quantity === b.quantity && a.payment === b.payment && a.printBase64 === b.printBase64);
@@ -130,7 +130,7 @@
     const draftRevision=crypto.randomUUID();
     await BenfuwanDraftStore.change(draftKey,null,()=>({...source,revision:draftRevision,updatedAt:new Date().toISOString()}));
     if(!await drafts.continueEditing(draftKey))throw Error('此設計無法安全恢復，原草稿與購物車已保留。');
-    const updated={...item,draftKey,draftRevision,orderKey:null};
+    const updated={...item,draftKey,draftRevision,orderKey:null,checkoutMode:null,checkoutStage:null};
     const db=await openIdb();
     await new Promise((resolve,reject)=>{
       const tx=db.transaction(IDB_STORE,'readwrite'),store=tx.objectStore(IDB_STORE);
@@ -156,7 +156,19 @@
     const original = window[name];
     window[name] = function (...args) {
       const expected = cartItem;
-      if (!expected || saving) return;
+      if (!expected || saving || checkoutPending) return;
+      const isCheckout=name==='submitOrder';
+      if(isCheckout&&!document.getElementById('form-surname')?.value.trim()){
+        toast('請填寫貴姓');return;
+      }
+      const button=document.getElementById('submit-order');
+      if(isCheckout){
+        checkoutPending=true;
+        button.disabled=true;
+        button.textContent='訂單處理中…';
+        button.setAttribute('aria-busy','true');
+        setBusy(true,'正在建立訂單…');
+      }
       return withCartLock(async()=>{
         if (!same(expected,await idbGet('cart'))) { toast('購物車已變更，請重新開啟確認。');return; }
         if (name==='submitOrder') {
@@ -172,6 +184,11 @@
         }
         if (!same(expected,await idbGet('cart'))) { toast('購物車已變更，請重新開啟確認。');return; }
         return original.apply(this,args);
+      }).finally(()=>{
+        if(isCheckout){
+          checkoutPending=false;button.disabled=false;button.textContent='確認下單';
+          button.removeAttribute('aria-busy');setBusy(false);
+        }
       });
     };
   }
@@ -191,6 +208,7 @@
       item.productStamp=await productStamp(item,shopData);
       cartItem = await withCartLock(()=>exchange(previous,drafts.key,item));
       if (!cartItem) throw Error('購物車未能保存');
+      window.BenfuwanOrderPayload?.warmCheckout(cartItem);
       updateCartBadge();renderCart();navigate('page-cart');toast('已儲存至購物車');
     } catch(error) {
       cartItem = previous;
@@ -271,6 +289,7 @@
   const render = window.renderCart;
   window.renderCart = function () {
     render.apply(this,arguments);
+    if(!saving)window.BenfuwanOrderPayload?.warmCheckout(cartItem);
     const token=++epoch, host=document.getElementById('cart-other-items');
     host.replaceChildren();
     others().then(items=>{

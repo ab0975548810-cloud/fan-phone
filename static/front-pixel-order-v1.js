@@ -370,7 +370,8 @@
       location.href='/admin';
     };
     try{
-      work=await api('/open');await loadAll();const d=work.design;
+      void loadEditorLibraries();
+      work=await api('/open');const d=work.design;
       ctx={...ctx,modelId:'pixel-original',styleId:'pixel-original',modelName:d.modelName||'原生產 PNG',styleName:d.styleName||'像素修補',printW:d.size[0]/d.factor/3,printH:d.size[1]/d.factor/3,maskUrl:'',printLineUrl:'',backgroundColor:'transparent',backgroundOpacity:0};
       document.getElementById('editor-model').textContent=ctx.modelName;document.getElementById('editor-style').textContent=ctx.styleName;
       editorURL.hash='editor';history.replaceState({page:'page-editor'},'',editorURL);showPage('page-editor');initCanvas();editorHasSession=true;

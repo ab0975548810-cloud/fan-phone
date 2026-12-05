@@ -1,0 +1,130 @@
+"""Pre-archive immutable checkout artwork. The token never authorizes a sale."""
+import hashlib
+import json
+import re
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+from flask import request
+from itsdangerous import BadSignature, URLSafeSerializer
+
+from design_sources import cleanup_plan, identity, owner, release, schedule_cleanup
+
+TTL = 60 * 60
+_SLOTS = threading.BoundedSemaphore(2)
+
+
+def canonical_hash(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                     separators=(',', ':')).encode()).hexdigest()
+
+
+def catalog_stamp(model, style):
+    from catalog_products import product_type
+    from print_center import _complete_model_style_profile
+    profile = _complete_model_style_profile(model, style['id'])
+    keys = ('preview_mask_img', 'print_line_img', 'print_w', 'print_h', 'print_x', 'print_y', 'print_angle')
+    return canonical_hash([model['id'], style['id'], product_type(model), style.get('price'),
+                           (style.get('model_colors') or {}).get(model['id'], style.get('colors')),
+                           [(profile or {}).get(key) for key in keys], model.get('preview_mask_img')])
+
+
+def signer(app):
+    return URLSafeSerializer(app.app.secret_key, salt='prepared-checkout-v1')
+
+
+def load_ticket(app, token, key):
+    try:
+        if not isinstance(token, str) or len(token) > 8 * 1024 * 1024:
+            raise ValueError
+        claims = signer(app).loads(token)
+        if claims['owner'] != owner(app) or claims['key'] != key:
+            raise ValueError
+        return claims
+    except (BadSignature, KeyError, TypeError, ValueError) as exc:
+        raise ValueError('購物車的生產檔案憑證無效，請重新確認') from exc
+
+
+def artifact_paths(app, order_id):
+    paths = [f'orders/{order_id}/print.png', f'orders/{order_id}/preview.png']
+    return paths if app.USE_SUPABASE else [path.replace('/', '_') for path in paths]
+
+
+def archive_design(app, design, order_id, model, style_id, paths):
+    from editable_stickers import configured, nodes, snapshot
+    if configured(design):
+        return snapshot(app, design, order_id, model, style_id, paths)
+    if isinstance(design, dict):
+        if design.get('render_contract_version'):
+            raise ValueError('不支援此生產結構版本')
+        if isinstance(design.get('objects'), list) and any(
+                str(obj.get('role') or '').startswith('editable-sticker-') for obj in nodes(design)):
+            raise ValueError('文字貼紙缺少新版生產結構，不可降級送印')
+    return design
+
+
+def install(app):
+    @app.app.route('/api/checkout-preparation', methods=['GET'])
+    def checkout_session():
+        owner(app)
+        return app.no_cache_json({'status':'success'})
+
+    @app.app.route('/api/checkout-preparation', methods=['POST'])
+    def prepare_checkout():
+        from commerce_patch import _shop
+        from catalog_products import film_ready
+        from security_perf import _limited
+
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return app.no_cache_json({'status':'error','msg':'購物車資料格式無效'}, 400)
+        key = data.get('idempotency_key')
+        if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,100}', key):
+            return app.no_cache_json({'status':'error','msg':'缺少購物車識別'}, 400)
+        client = owner(app)
+        blocked, _ = _limited('checkout-preparation', client, 30, 1800)
+        if blocked:
+            return app.no_cache_json({'status':'error','msg':'購物車檔案準備過於頻繁，請稍後再試'}, 429)
+        if not _SLOTS.acquire(blocking=False):
+            return app.no_cache_json({'status':'error','code':'PREPARATION_BUSY','msg':'正在準備其他設計，請稍後再試'}, 503)
+        design = data.get('design_json')
+        try:
+            shop = _shop(app)
+            model = next((m for m in shop['models'] if m['id'] == data.get('model_id') and m.get('status', True)), None)
+            style = next((s for s in shop['styles'] if s['id'] == data.get('style_id') and s.get('status', True)), None)
+            if not model or not style or not film_ready(model, style):
+                raise ValueError('手機型號或手機殼款式尚未設定或已停用')
+            stamp = catalog_stamp(model, style)
+            print_raw = app.decode_png_data_url(data.get('print_file'))
+            preview_raw = app.decode_png_data_url(data.get('mockup_file'))
+            art = canonical_hash([identity(app, design), hashlib.sha256(print_raw).hexdigest(),
+                                  hashlib.sha256(preview_raw).hexdigest()])
+            # No shared final keys between preflights. A retry can reuse the
+            # order request key and logical art fingerprint without overwrites.
+            order_id = f"{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
+            cleanup_plan(app, order_id)
+            frozen = archive_design(app, design, order_id, model, style['id'], [])
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                writes = [pool.submit(app.upload_private_bytes, f'orders/{order_id}/{name}', raw)
+                          for name, raw in (('print.png', print_raw), ('preview.png', preview_raw))]
+                for future in writes:
+                    future.result()
+            expires = int(time.time()) + TTL
+            ticket = signer(app).dumps(dict(owner=client, key=key, order=order_id, expires=expires,
+                model=model['id'], style=style['id'], catalog=stamp, artwork=art, design=frozen))
+            if len(ticket) > 8 * 1024 * 1024:
+                raise ValueError('設計資料太大，請減少圖層後再試')
+            # The private cleanup intent remains valid beyond ticket expiry.
+            # Checkout has no storage deletion or archival work on its hot path.
+            release(app, design)
+            return app.no_cache_json({'status':'success','ticket':ticket,'expiresAt':expires})
+        except ValueError as exc:
+            return app.no_cache_json({'status':'error','msg':str(exc)}, 400)
+        except Exception as exc:
+            app.app.logger.warning('Checkout preparation failed: %s', type(exc).__name__)
+            return app.no_cache_json({'status':'error','msg':'購物車檔案暫時無法準備，請重試'}, 503)
+        finally:
+            _SLOTS.release()
+            schedule_cleanup(app)

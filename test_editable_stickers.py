@@ -63,6 +63,55 @@ class EditableTests(unittest.TestCase):
             item.update(sourceRef=result.json['sourceRef'],sourceSha256=result.json['sha256'])
         return draft
 
+    def prepare_checkout(self, draft, key=None):
+        request = self.body(self.upload(draft), key)
+        with mock.patch.object(editable, 'public_image', return_value=mask()):
+            response = self.client.post('/api/checkout-preparation', json=request)
+        self.assertEqual(response.status_code, 200, response.json)
+        for k in ('design_json', 'print_file', 'mockup_file'):
+            del request[k]
+        request['prepared_checkout'] = response.json['ticket']
+        return request
+
+    def test_prepared_checkout_retains_originals_and_commits_once_without_storage(self):
+        draft = dict(self.draft, orderDesignVersion=1)
+        before = app.commerce.read()
+        request = self.prepare_checkout(draft)
+        replacement = self.prepare_checkout(draft, request['idempotency_key'])
+        self.assertEqual(app.commerce.read(), before)
+        self.assertEqual(self.fixture.fake.calls, [])
+        with mock.patch.object(app, 'upload_private_bytes', side_effect=AssertionError('checkout PUT')), \
+             mock.patch.object(app, 'delete_private_path', side_effect=AssertionError('checkout DELETE')), \
+             mock.patch.object(design_sources, 'read', side_effect=AssertionError('checkout GET')), \
+             mock.patch.object(app.print_center, 'wake_dispatcher'):
+            first = self.client.post('/api/create_order', json=request)
+            self.assertEqual(first.status_code, 200, first.json)
+            retry = self.client.post('/api/create_order', json=replacement)
+            self.assertEqual(retry.json, first.json)
+        order_id = first.json['order_id']
+        order = app.commerce.store.order(order_id)
+        self.assertEqual(len(app.commerce.read()['order_finance']), len(before['order_finance']) + 1)
+        self.assertEqual(len([row for row in app.commerce.read()['inventory_ledger'] if row['order_id'] == order_id]), 1)
+        self.assertEqual(app.print_center._download_artwork(order['design_json']['objects'][0]['src']), image())
+        self.assertTrue(order['design_json']['editorContext']['previewPath'])
+        self.assertEqual(self.fixture.fake.calls, [])
+
+    def test_prepared_checkout_rejects_forgery_expiry_and_stale_spec(self):
+        from checkout_preparation import signer
+        request = self.prepare_checkout(self.draft)
+        before = app.commerce.read()
+        stale = signer(app).loads(request['prepared_checkout'])
+        other = app.app.test_client()
+        self.assertEqual(other.post('/api/create_order', json=request).status_code, 400)
+        forged = dict(request, prepared_checkout=request['prepared_checkout'] + 'x')
+        self.assertEqual(self.client.post('/api/create_order', json=forged).status_code, 400)
+        for field, code in (('expires', 'PREPARATION_EXPIRED'), ('catalog', 'PREPARATION_CHANGED')):
+            stale_claims = dict(stale, **{field: 0})
+            body = dict(request, prepared_checkout=signer(app).dumps(stale_claims))
+            response = self.client.post('/api/create_order', json=body)
+            self.assertEqual((response.status_code, response.json['code']), (400, code))
+        self.assertEqual(app.commerce.read(), before)
+
     def test_schema_and_normalized_area(self):
         editable.validate(self.draft)
         for area in ({'x':.8,'y':.1,'width':.3,'height':.5},{'x':0,'y':0,'width':0,'height':1},{'x':True,'y':0,'width':.5,'height':1}):

@@ -8,6 +8,7 @@ import threading
 import tempfile
 import time
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -904,10 +905,7 @@ def design_draft_test(browser, base):
     draft_preview = fixture_data_url('iphone13-preview.png')
     draft_print = fixture_data_url('iphone13-print.png')
 
-    def configure_draft_catalog(route):
-        response = route.fetch()
-        payload = response.json()
-        catalog = payload.get('data', payload)
+    def draft_catalog(catalog):
         models = [row for row in catalog.get('models', []) if row and row.get('status') is not False]
         styles = [row for row in catalog.get('styles', []) if row and row.get('status') is not False]
         assert models and styles, 'draft fixture requires one active model and style'
@@ -922,6 +920,29 @@ def design_draft_test(browser, base):
             'print_angle': 0,
         }
         style.setdefault('model_colors', {})[model['id']] = ['透明', '黑']
+        return catalog
+
+    # Checkout preparation validates against the server catalog and reads the
+    # exact mask bytes. Supply the same isolated product to both sides.
+    import commerce_patch
+    import editable_stickers
+    raw_shop, public_image = commerce_patch._shop, editable_stickers.public_image
+    artwork = {draft_preview: (MASK_FIXTURE_DIR / 'iphone13-preview.png').read_bytes(),
+               draft_print: (MASK_FIXTURE_DIR / 'iphone13-print.png').read_bytes()}
+
+    def draft_image(app, url):
+        return artwork[url] if url in artwork else public_image(app, url)
+
+    with mock.patch.object(commerce_patch, '_shop', side_effect=lambda app: draft_catalog(copy.deepcopy(raw_shop(app)))), \
+         mock.patch.object(editable_stickers, 'public_image', side_effect=draft_image):
+        exercise_design_draft(browser, base, profile_dir, draft_catalog)
+
+
+def exercise_design_draft(browser, base, profile_dir, draft_catalog):
+    def configure_draft_catalog(route):
+        response = route.fetch()
+        payload = response.json()
+        draft_catalog(payload.get('data', payload))
         route.fulfill(response=response, body=json.dumps(payload, ensure_ascii=False))
 
     def reopen_browser():
@@ -1330,6 +1351,7 @@ def checkout_test(browser, base):
     }""")
     page.wait_for_timeout(100)
     assert sent == [], sent
+    assert page.evaluate("async()=>!(await idbGet('cart')).orderKey")
     print('FRONT_SUBMIT_REJECTS_NON_HQ_CART_OK')
     page.evaluate("""async () => {
       const c=document.createElement('canvas');c.width=2;c.height=2;
