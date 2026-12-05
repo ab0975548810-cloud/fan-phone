@@ -208,6 +208,7 @@
       item.productStamp=await productStamp(item,shopData);
       cartItem = await withCartLock(()=>exchange(previous,drafts.key,item));
       if (!cartItem) throw Error('購物車未能保存');
+      window.BenfuwanOrderPayload?.warmCheckout(cartItem);
       updateCartBadge();renderCart();navigate('page-cart');toast('已儲存至購物車');
     } catch(error) {
       cartItem = previous;
@@ -288,7 +289,7 @@
   const render = window.renderCart;
   window.renderCart = function () {
     render.apply(this,arguments);
-    window.BenfuwanOrderPayload?.warmCheckout(cartItem);
+    if(!saving)window.BenfuwanOrderPayload?.warmCheckout(cartItem);
     const token=++epoch, host=document.getElementById('cart-other-items');
     host.replaceChildren();
     others().then(items=>{

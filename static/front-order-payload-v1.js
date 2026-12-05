@@ -152,11 +152,10 @@
   function warmCheckout(item){
     if(item?.printBase64&&!isLegacy(item))void prepareCheckout(item).catch(()=>{});
   }
-  function invalidateCheckout(item){
+  async function invalidateCheckout(item){
     delete item.checkoutStage;
     prepared.delete(item);drafts.delete(revisionKey(item));
-    void idbDel(CACHE_KEY);
-    void idbSet('cart',item);
+    await Promise.all([idbDel(CACHE_KEY),idbSet('cart',item)]);
   }
   let preparing=false;
   if(typeof baseSubmit==='function'&&!baseSubmit.__bfPayloadWrapped){
