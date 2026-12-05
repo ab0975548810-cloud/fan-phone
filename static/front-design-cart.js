@@ -20,6 +20,7 @@
     const fields=[model.name,style.name,BenfuwanProducts.type(model),Number(style.price),
       style.model_colors?.[model.id] || style.colors,profile.previewUrl,profile.printUrl,
       profile.printW,profile.printH,profile.printX,profile.printY,profile.printAngle];
+    if(profile.filmFrame)fields.push(profile.filmFrame);
     const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(fields)));
     return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
   }

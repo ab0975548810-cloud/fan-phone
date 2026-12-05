@@ -66,6 +66,11 @@
     return element ? element.value : fallback;
   }
 
+  const filmPositionFields = ['preview', 'production', 'rotated'];
+  function filmPosition(kind) {
+    return ['x', 'y'].map(axis => value(`model-profile-film-${kind}-${axis}`).trim());
+  }
+
   function currentProfileSnapshot() {
     return JSON.stringify({
       preview_mask_img: value('model-profile-mask-url').trim(),
@@ -75,6 +80,8 @@
       print_w: value('model-profile-w'),
       print_h: value('model-profile-h'),
       print_angle: value('model-profile-angle', '0'),
+      film_bleed_mm: value('model-profile-film-bleed'),
+      film_positions: filmPositionFields.map(filmPosition),
     });
   }
 
@@ -108,6 +115,7 @@
       <div class="notice"><b>A5 Desktop 列印參數</b><br>X / Y 是治具定位，座標原點在治具右下角；W / H 是實際列印尺寸。A5 有效範圍為 200 × 230 mm。儲存後只同步此型號、此殼款啟用中的商品 SKU；不同顏色共用本設定。</div>
       <div class="row four"><div class="field"><label>定位 X mm</label><input id="model-profile-x" type="number" step="0.1" value="${esc(profile.print_x ?? 0)}"></div><div class="field"><label>定位 Y mm</label><input id="model-profile-y" type="number" step="0.1" value="${esc(profile.print_y ?? 0)}"></div><div class="field"><label>列印 W mm</label><input id="model-profile-w" type="number" step="0.1" min="0.001" value="${esc(profile.print_w ?? '')}"></div><div class="field"><label>列印 H mm</label><input id="model-profile-h" type="number" step="0.1" min="0.001" value="${esc(profile.print_h ?? '')}"></div></div>
       <div class="field"><label>角度（預設 0°）</label><input id="model-profile-angle" type="number" step="0.1" value="${esc(profile.print_angle ?? 0)}"></div>
+      ${film ? filmCalibration(profile) : ''}
     </div>`;
     host.querySelectorAll('[data-profile-style]').forEach(button => button.onclick = () => {
       const nextStyleId = button.dataset.profileStyle;
@@ -143,6 +151,21 @@
     profileSnapshot = currentProfileSnapshot();
   }
 
+  function filmCalibration(profile) {
+    const coordinateRow = (kind, title, values, page) => `<div class="field"><b>${title}</b>
+      ${kind !== 'rotated' ? `<small id="model-profile-film-${kind}-page">${page
+        ? `已驗證 PNG 全頁 ${Number(page.width).toFixed(2)} × ${Number(page.height).toFixed(2)} mm`
+        : '儲存時驗證 PNG 全頁尺寸'}</small>` : ''}
+      <div class="row">${['x', 'y'].map((axis, index) => `<label>${axis.toUpperCase()} mm
+        <input id="model-profile-film-${kind}-${axis}" type="number" step="0.01" value="${esc(values?.[index] ?? '')}"></label>`).join('')}</div></div>`;
+    return `<div class="field"><label for="model-profile-film-bleed">固定毫米出血（每邊 mm，留空沿用舊版）</label>
+      <input id="model-profile-film-bleed" type="number" step="0.01" min="0" value="${esc(profile.film_bleed_mm ?? '')}">
+      <small>W / H 以已校正的實物為準，瑞印任務寬高各加兩倍出血。兩張 PNG 需保留 CorelDRAW 整頁及 DPI。全頁比實物大時，請填頁面左上到實物原點的距離。</small>
+      ${coordinateRow('preview','預覽 PNG 的實物原點',profile.film_origins_mm?.preview,profile.film_pages?.preview)}
+      ${coordinateRow('production','打印線圖 PNG 的實物原點',profile.film_origins_mm?.production,profile.film_pages?.production)}
+      ${coordinateRow('rotated','旋轉並加出血時，校正後的瑞印任務原點',profile.film_rotated_xy)}</div>`;
+  }
+
   async function uploadProfileImage(event, kind) {
     const file = event.target.files && event.target.files[0];
     if (!file) return;
@@ -153,6 +176,8 @@
       hidden.value = url;
       image.src = url;
       image.style.display = 'block';
+      const page = document.getElementById(`model-profile-film-${kind === 'mask' ? 'preview' : 'production'}-page`);
+      if (page) page.textContent = '已上傳新圖檔，儲存時驗證 PNG 全頁尺寸';
     } catch (error) {
       notify(error.message || error);
     } finally {
@@ -213,6 +238,22 @@
       print_h: Number(value('model-profile-h')),
       print_angle: Number(value('model-profile-angle', 0)) || 0,
     };
+    const bleed=value('model-profile-film-bleed').trim();
+    if(editingFilm()&&bleed!==''){
+      profile.film_bleed_mm=Number(bleed);
+      if(!Number.isFinite(profile.film_bleed_mm)||profile.film_bleed_mm<0)
+        return notify('固定毫米底膜需要非負出血');
+      const [preview, production, rotated] = filmPositionFields.map(filmPosition);
+      if ([preview, production, rotated].some(pair=>pair.some(Boolean) && !pair.every(Boolean)))
+        return notify('原點 X / Y 請成對輸入');
+      if (profile.film_bleed_mm>0 && profile.print_angle%360 && !rotated.every(Boolean))
+        return notify('請填寫旋轉並加出血後，已核對的瑞印任務原點 X / Y');
+      profile.film_origins_mm = {
+        ...(preview.every(Boolean)?{preview:preview.map(Number)}:{}),
+        ...(production.every(Boolean)?{production:production.map(Number)}:{})
+      };
+      if (rotated.every(Boolean)) profile.film_rotated_xy = rotated.map(Number);
+    }
     if (!name) return notify('請填型號名稱');
     if (!complete(profile)) return notify('請上傳此殼款的預覽遮罩、打印線圖，並確認列印 W / H 大於 0');
     const previous = editingModel || {};

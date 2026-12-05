@@ -14,6 +14,7 @@
   function editorGeometry(model, profile, sourceFrame) {
     const width = Math.max(1, Math.round(profile.printW * 3));
     if (!isFilm(model)) return { width, height: Math.max(1, Math.round(profile.printH * 3)) };
+    if(profile.filmFrame)return {width,height:width*profile.printH/profile.printW};
     const frame = sourceFrame || filmFrames.get(profile.printUrl);
     if (!frame) throw new Error('背膜刀模尚未載入，請稍後再試。');
     // Fabric logical dimensions may be fractional: do not round each axis
@@ -23,7 +24,7 @@
 
   async function prepareEditorGeometry(model, styleId) {
     const profile = profileFor(model, styleId);
-    if (!isFilm(model)) return editorGeometry(model, profile);
+    if (!isFilm(model)||profile.filmFrame) return editorGeometry(model, profile);
     if (!filmFrames.has(profile.printUrl)) {
       if (!filmLoads.has(profile.printUrl)) {
         filmLoads.set(profile.printUrl, new Promise((resolve, reject) => {
@@ -58,16 +59,25 @@
     const printUrl = text(raw && raw.print_line_img);
     const printW = Number(raw && raw.print_w);
     const printH = Number(raw && raw.print_h);
+    const printX = Number(raw && raw.print_x) || 0;
+    const printY = Number(raw && raw.print_y) || 0;
+    const printAngle = Number(raw && raw.print_angle) || 0;
+    const filmBleed = Number(raw?.film_bleed_mm);
+    const filmFrame=isFilm(model)&&raw?.film_bleed_mm!=null
+      ?Object.freeze({version:'physical-film-v1',width:printW,height:printH,left:printX,top:printY,
+        angle:printAngle,bleed:filmBleed,sources:raw.film_pages,
+        ...(filmBleed>0&&printAngle%360?{rotatedXY:raw.film_rotated_xy}:{})})
+      :null;
     const missing = [];
     if (!previewUrl) missing.push('preview_mask_img');
     if (!printUrl) missing.push('print_line_img');
     if (!Number.isFinite(printW) || printW <= 0) missing.push('print_w');
     if (!Number.isFinite(printH) || printH <= 0) missing.push('print_h');
+    if (filmFrame && (!filmFrame.sources?.preview || !filmFrame.sources?.production)) missing.push('film_pages');
     return Object.freeze({
       ready: missing.length === 0, missing, previewUrl, printUrl, printW, printH,
-      printX: Number(raw && raw.print_x) || 0,
-      printY: Number(raw && raw.print_y) || 0,
-      printAngle: Number(raw && raw.print_angle) || 0,
+      printX, printY, filmFrame,
+      printAngle,
       legacy: Boolean(raw && raw === model),
     });
   }
@@ -170,6 +180,7 @@
     ctx.printW = profile.printW;
     ctx.printH = profile.printH;
     ctx.printAngle = profile.printAngle;
+    ctx.filmFrame = profile.filmFrame;
     return true;
   };
 

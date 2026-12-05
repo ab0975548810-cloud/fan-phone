@@ -107,8 +107,8 @@
     finally { output.width = output.height = mask.canvas.width = mask.canvas.height = 1; }
   }
 
-  function ensureClip(target, url, retry = false) {
-    const key = [url, target.width, target.height].join('|');
+  function ensureClip(target, url, retry = false, frame = null) {
+    const key = [url, target.width, target.height, JSON.stringify(frame?.sources?.preview)].join('|');
     let state = states.get(target);
     if (state && state.key === key && !(retry && state.error)) {
       target.clipPath = state.clip;
@@ -124,14 +124,19 @@
       try {
         if (!url) throw new Error('這個型號尚未設定可印範圍，請選擇其他型號或聯絡店家。');
         const img = await loadImage(url, '可印範圍讀取失敗，請稍後重新預覽。');
-        const mask = normalizeMaskImage(img);
         if (canvas !== target || states.get(target) !== state) throw new Error('型號已切換，請重新預覽。');
         state.image = img;
-        state.mask = mask;
+        if (frame) {
+          state.guide = makeCanvas(1200, Math.round(1200 * frame.height / frame.width));
+          drawRegisteredMask(state.guide.getContext('2d'), img, frame, true);
+        } else {
+          state.mask = normalizeMaskImage(img);
+          state.guide = img;
+        }
         // Print mask 與 preview overlay 各自以完整 source frame scale-to-fill
         // 到同一 editor canvas；兩張素材不必有相同的 raster resolution。
         // normalized mask 僅保留給既有 production PNG 輸出，不回頭改寫前台座標。
-        state.clip = editorClip(target, img);
+        state.clip = editorClip(target, state.guide);
         target.clipPath = state.clip;
         target.requestRenderAll();
         return state;
@@ -146,7 +151,8 @@
   window.applyCaseBoundaryClip = function () {
     if (typeof canvas === 'undefined' || !canvas) return;
     const target = canvas, context = ctx;
-    const maskUrl = context.printLineUrl || '', overlayUrl = context.maskUrl || '';
+    const overlayUrl = context.maskUrl || '';
+    const maskUrl = context.filmFrame ? overlayUrl : context.printLineUrl || '';
     const overlay = document.getElementById('phone-mask');
     const editorGuide = document.getElementById('print-area-guide');
     if (editorGuide) editorGuide.style.display = 'none';
@@ -156,10 +162,14 @@
         overlay.style.display = 'none';
       }
     });
-    ensureClip(target, maskUrl).then(async state => {
-      applyEditorGuide(target, state.image);
+    ensureClip(target, maskUrl, false, context.filmFrame).then(async state => {
+      if (canvas !== target || ctx !== context) return;
+      applyEditorGuide(target, state.guide);
+      if (context.filmFrame) return;
       return [state, await ensurePreviewOverlay(target, overlayUrl)];
-    }).then(([, overlayState]) => {
+    }).then(result => {
+      if (!result) return;
+      const [, overlayState] = result;
       if (canvas !== target || ctx !== context || context.printLineUrl !== maskUrl || context.maskUrl !== overlayUrl) return;
       if (!overlay) return;
       showEditorOverlay(overlayState.dataUrl);
@@ -237,6 +247,62 @@
     g.globalCompositeOperation = 'source-over';
     source.width = source.height = 1;
     maskLayer.width = maskLayer.height = 1;
+    return output;
+  }
+
+  function drawRegisteredMask(g, mask, frame, preview) {
+    const page = frame.sources?.[preview ? 'preview' : 'production'];
+    if (!page || page.pixels[0] !== mask.naturalWidth || page.pixels[1] !== mask.naturalHeight)
+      throw new Error('底膜來源頁面尺寸已變更，請重新核對來源定位。');
+    const bleed = preview ? 0 : frame.bleed;
+    const xScale = g.canvas.width / (frame.width + 2 * bleed);
+    const yScale = g.canvas.height / (frame.height + 2 * bleed);
+    g.imageSmoothingEnabled = true;
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(mask, (bleed - page.x) * xScale, (bleed - page.y) * yScale, page.width * xScale, page.height * yScale);
+  }
+
+  function renderPhysicalFilm(target, mask, width, height, frame, preview = false) {
+    const bleed = preview ? 0 : frame.bleed;
+    const pxPerMmX = width / (frame.width + 2 * bleed);
+    const pxPerMmY = height / (frame.height + 2 * bleed);
+    // The designer's origin is the top-left of the nominal substrate.
+    // Adding an envelope only translates that origin into the padded raster.
+    const transform = [
+      pxPerMmX * frame.width / target.width, 0, 0,
+      pxPerMmY * frame.height / target.height, pxPerMmX * bleed, pxPerMmY * bleed
+    ];
+    const output = makeCanvas(width, height);
+    const g = output.getContext('2d');
+    const previous = {
+      width: target.width, height: target.height, viewportTransform: target.viewportTransform,
+      clipPath: target.clipPath, interactive: target.interactive, enableRetinaScaling: target.enableRetinaScaling,
+      contextTop: target.contextTop
+    };
+    try {
+      Object.assign(target, {
+        width, height, viewportTransform: transform, clipPath: null, interactive: false,
+        enableRetinaScaling: false, contextTop: null
+      });
+      target.renderCanvas(g, target.getObjects().filter(o => !['guide', 'slot-guide'].includes(o.role)));
+    } finally {
+      Object.assign(target, previous);
+      target.calcViewportBoundaries();
+      target.requestRenderAll();
+    }
+    if (preview) {
+      g.globalCompositeOperation = 'destination-over';
+      g.fillStyle = '#f8f8f8';
+      g.fillRect(0, 0, width, height);
+    }
+    try {
+      g.globalCompositeOperation = 'destination-in';
+      drawRegisteredMask(g, mask, frame, preview);
+      g.globalCompositeOperation = 'source-over';
+    } catch (error) {
+      output.width = output.height = 1;
+      throw error;
+    }
     return output;
   }
 
@@ -322,7 +388,7 @@
     const width = target.width / (frame?.width || 1), height = target.height / (frame?.height || 1);
     return new fabric.Image(mask, {
       left: -(frame?.left || 0)*width, top: -(frame?.top || 0)*height,
-      originX:'left', originY:'top', scaleX:width/mask.naturalWidth, scaleY:height/mask.naturalHeight,
+      originX:'left', originY:'top', scaleX:width/(mask.naturalWidth || mask.width), scaleY:height/(mask.naturalHeight || mask.height),
       absolutePositioned:true, selectable:false, evented:false, excludeFromExport:true
     });
   }
@@ -386,7 +452,7 @@
   function refreshFilmDisplay(target) {
     if (!target.__bfFilmRetina || typeof canvas === 'undefined' || canvas !== target) return;
     const clip = states.get(target), preview = overlayStates.get(target);
-    if (clip?.image && !clip.error) applyEditorGuide(target, clip.image);
+    if (clip?.guide && !clip.error) applyEditorGuide(target, clip.guide);
     const overlay = document.getElementById('phone-mask');
     // The validated original full-frame PNG already has sufficient resolution.
     // Avoid enlarging its logical-canvas raster; preview/export keep their cache.
@@ -477,6 +543,7 @@
     ensureClip,
     ensurePreviewOverlay,
     renderPrint,
+    renderPhysicalFilm,
     renderProductionMask,
     mountCroppedEditorFrame,
     pixelsForMm: mm => Math.round(Number(mm) * PIXELS_PER_MM)

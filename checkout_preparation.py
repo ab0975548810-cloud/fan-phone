@@ -23,9 +23,12 @@ def canonical_hash(value):
 
 def catalog_stamp(model, style):
     from catalog_products import product_type
+    from physical_film import KEY, PAGES, ROTATED_XY
     from print_center import _complete_model_style_profile
     profile = _complete_model_style_profile(model, style['id'])
     keys = ('preview_mask_img', 'print_line_img', 'print_w', 'print_h', 'print_x', 'print_y', 'print_angle')
+    if profile and KEY in profile:
+        keys += (KEY, PAGES, ROTATED_XY)
     return canonical_hash([model['id'], style['id'], product_type(model), style.get('price'),
                            (style.get('model_colors') or {}).get(model['id'], style.get('colors')),
                            [(profile or {}).get(key) for key in keys], model.get('preview_mask_img')])
@@ -53,9 +56,13 @@ def artifact_paths(app, order_id):
 
 
 def archive_design(app, design, order_id, model, style_id, paths):
+    from physical_film import KEY
+    from print_center import _complete_model_style_profile
     from editable_stickers import configured, nodes, snapshot
     if configured(design):
         return snapshot(app, design, order_id, model, style_id, paths)
+    if KEY in (_complete_model_style_profile(model, style_id) or {}):
+        raise ValueError('此底膜需使用最新版編輯器，請重新載入並儲存設計')
     if isinstance(design, dict):
         if design.get('render_contract_version'):
             raise ValueError('不支援此生產結構版本')
@@ -63,6 +70,18 @@ def archive_design(app, design, order_id, model, style_id, paths):
                 str(obj.get('role') or '').startswith('editable-sticker-') for obj in nodes(design)):
             raise ValueError('文字貼紙缺少新版生產結構，不可降級送印')
     return design
+
+
+def verify_production_png(raw, design):
+    from physical_film import pixels
+    production = design.get('production') if isinstance(design, dict) else None
+    frame = production.get('filmFrame') if isinstance(production, dict) else None
+    if frame:
+        from io import BytesIO
+        from PIL import Image
+        with Image.open(BytesIO(raw)) as image:
+            if image.size != pixels(frame) or any(abs(x - 720) > .05 for x in image.info.get('dpi', (0, 0))):
+                raise ValueError('底膜 720 DPI 生產圖與含出血尺寸不一致，請重新產生預覽')
 
 
 def install(app):
@@ -106,6 +125,7 @@ def install(app):
             order_id = f"{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
             cleanup_plan(app, order_id)
             frozen = archive_design(app, design, order_id, model, style['id'], [])
+            verify_production_png(print_raw, frozen)
             with ThreadPoolExecutor(max_workers=2) as pool:
                 writes = [pool.submit(app.upload_private_bytes, f'orders/{order_id}/{name}', raw)
                           for name, raw in (('print.png', print_raw), ('preview.png', preview_raw))]

@@ -272,6 +272,9 @@ def install(app, store, admin, actor, signer):
         if not versions:
             order=app.commerce.store.order(order_id)
             if not order:raise ValueError('訂單不存在')
+            design=order.get('design_json') or {}
+            if isinstance(design,dict) and (design.get('production') or {}).get('filmFrame'):
+                raise ValueError('固定毫米底膜須從原始圖層編輯，以保留封存的座標與出血')
             try:
                 raw=read(app,order.get('print_path'));im=png(raw,dpi=True)
             except (OSError,SyntaxError,ValueError) as exc:

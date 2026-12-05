@@ -556,8 +556,15 @@ class PrintService:
         profile = self._materialize_sku_profile(order, sku_id)
         if not profile:
             raise PrintError("PROFILE_MISSING", "請先到「品牌及型號」儲存此型號的列印參數")
+        dispatch_profile = self._physical_film_profile(order, profile)
+        path, raw = self._canonical_artwork(order, profile)
+        return self.store.create_job(
+            {**order, "print_path": path}, sku_id, dispatch_profile, hashlib.sha256(raw).hexdigest(),
+            secrets.token_urlsafe(18),
+        )
+
+    def _canonical_artwork(self, order, profile):
         from editable_stickers import ProductionRenderError, configured as editable_contract, render as render_editable
-        print_order = order
         if editable_contract(order.get("design_json")):
             try:
                 path, raw, _ = render_editable(self.app, order, profile, self._download_artwork)
@@ -567,15 +574,20 @@ class PrintService:
                                  retryable=exc.retryable, stage=exc.stage) from exc
             except (ValueError, OSError) as exc:
                 raise PrintError("PRODUCTION_REBUILD_FAILED", "生產圖無法重建：" + str(exc), 422) from exc
-            print_order = {**order, "print_path": path}
-        else:
-            if isinstance(order.get("design_json"), dict) and order["design_json"].get("render_contract_version"):
-                raise PrintError("PRODUCTION_REBUILD_FAILED", "生產圖無法重建：不支援此生產結構版本", 422)
-            raw = self._download_artwork(order["print_path"])
-        return self.store.create_job(
-            print_order, sku_id, profile, hashlib.sha256(raw).hexdigest(),
-            secrets.token_urlsafe(18),
-        )
+            return path, raw
+        if isinstance(order.get("design_json"), dict) and order["design_json"].get("render_contract_version"):
+            raise PrintError("PRODUCTION_REBUILD_FAILED", "生產圖無法重建：不支援此生產結構版本", 422)
+        return order["print_path"], self._download_artwork(order["print_path"])
+
+    @staticmethod
+    def _physical_film_profile(order, profile):
+        from physical_film import profile_for_dispatch
+        design = order.get('design_json')
+        frame = (design.get('production') or {}).get('filmFrame') if isinstance(design, dict) else None
+        try:
+            return profile_for_dispatch(profile, frame)
+        except ValueError as exc:
+            raise PrintError('PRODUCTION_GEOMETRY_MISMATCH', str(exc), 422, stage='geometry') from exc
 
     def prepare(self, order_id, key):
         self._assert_handoff_review_clear(order_id)
@@ -768,6 +780,16 @@ class PrintService:
         source_profile = _complete_model_style_profile(model, style_id)
         if not source_profile:
             raise PrintError("BAD_MODEL_PROFILE", "預覽遮罩、打印線圖與列印尺寸必須完整", 400)
+        from physical_film import KEY, calibrate
+        if KEY in source_profile:
+            from editable_stickers import public_image
+            try:
+                if product_type(model) != 'camera_film':
+                    raise ValueError('固定毫米出血只適用於鏡頭底膜')
+                calibrate(source_profile, public_image(self.app, source_profile['preview_mask_img']),
+                          public_image(self.app, source_profile['print_line_img']))
+            except (ValueError, OSError) as exc:
+                raise PrintError("BAD_FILM_FRAME", str(exc), 400) from exc
         profile_values = {
             "width_mm": _as_decimal(source_profile.get("print_w"), "寬度", positive=True),
             "height_mm": _as_decimal(source_profile.get("print_h"), "高度", positive=True),
@@ -831,6 +853,19 @@ class PrintService:
         if not profile:
             self.store.finish_request(key, "FAILED", {"code": "PROFILE_MISSING"})
             raise PrintError("PROFILE_MISSING", "列印參數未設定")
+        order = self.app.commerce.store.order(job["order_id"]) or {}
+        from order_designs import Revisions
+        if order.get("remake_source_id") and any(
+            (row["document"].get("production") or {}).get("filmFrame")
+            for row in Revisions(self.app).rows(order["id"])
+        ):
+            self.store.finish_request(key, "FAILED", {"code": "PROFILE_LOCKED"})
+            raise PrintError("PROFILE_LOCKED", "固定毫米底膜重製單使用原列印任務定位")
+        try:
+            profile = self._physical_film_profile(order, profile)
+        except PrintError:
+            self.store.finish_request(key, "FAILED", {"code": "PRODUCTION_GEOMETRY_MISMATCH"})
+            raise
         fields = {name: profile[name] for name in ("width_mm", "height_mm", "left_mm", "top_mm", "copies", "spot_color", "channel", "angle")}
         fields["profile_complete"] = True
         updated = self.store.patch_job(job_id, fields, ("PREPARED",))
@@ -1265,13 +1300,18 @@ class PrintService:
         profile = self._materialize_sku_profile(order, sku_id)
         if not profile:
             raise PrintError("PROFILE_MISSING", "請先到「品牌及型號」儲存此型號的列印參數")
-        raw = self._download_artwork(order["print_path"])
+        dispatch_profile = self._physical_film_profile(order, profile)
+        if dispatch_profile is not profile:
+            path, raw = self._canonical_artwork(order, profile)
+        else:
+            path = order["print_path"]
+            raw = self._download_artwork(path)
         return order, {
-            "sku_id": sku_id, "artwork_path": order["print_path"],
+            "sku_id": sku_id, "artwork_path": path,
             "artwork_sha256": hashlib.sha256(raw).hexdigest(),
             "artwork_token_nonce": secrets.token_urlsafe(18),
             "profile_complete": True,
-            **{name: profile.get(name) for name in (
+            **{name: dispatch_profile.get(name) for name in (
                 "width_mm", "height_mm", "left_mm", "top_mm", "copies",
                 "spot_color", "channel", "angle")},
         }
