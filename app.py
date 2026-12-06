@@ -27,11 +27,6 @@ try:
 except Exception:
     requests = None
 
-try:
-    from supabase import create_client
-except Exception:
-    create_client = None
-
 app = Flask(__name__)
 app.secret_key = os.environ.get('FLASK_SECRET_KEY', 'dev_only_change_me')
 ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', 'fan123')
@@ -60,13 +55,29 @@ TEMPLATES_FILE = 'templates.json'
 for d in [SAVE_DIR, STATIC_DIR, STICKER_DIR, MATERIAL_DIR]:
     os.makedirs(d, exist_ok=True)
 
-# === Supabase persistence (enabled only when both env vars exist) ===
+# PostgreSQL rehearsal is explicit; retain the existing backend when not selected.
 SUPABASE_URL = os.environ.get('SUPABASE_URL', '').strip()
 SUPABASE_SERVICE_ROLE_KEY = os.environ.get('SUPABASE_SERVICE_ROLE_KEY', '').strip()
 SUPABASE_PUBLIC_BUCKET = os.environ.get('SUPABASE_PUBLIC_BUCKET', 'case-assets').strip() or 'case-assets'
 SUPABASE_PRIVATE_BUCKET = os.environ.get('SUPABASE_PRIVATE_BUCKET', 'case-private').strip() or 'case-private'
-USE_SUPABASE = bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY and create_client)
-SUPABASE = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY) if USE_SUPABASE else None
+POSTGRES_MODE = os.environ.get('FAN_DATABASE_BACKEND', '').strip().lower() == 'postgres'
+if POSTGRES_MODE:
+    from postgres_data import PostgresData
+    dsn = os.environ.get('DATABASE_URL', '').strip()
+    if not dsn or not uses_r2() or os.environ.get('R2_ROLLBACK_MIRROR','').lower() == 'true':
+        raise RuntimeError('PostgreSQL requires DATABASE_URL and R2 without Supabase mirror')
+    SUPABASE_URL = os.environ.get('LEGACY_CATALOG_ORIGIN','').strip()
+    # Existing stores share this adapter slot; no Supabase client is constructed.
+    SUPABASE = PostgresData(dsn)
+else:
+    try:
+        from supabase import create_client
+    except ImportError:
+        create_client = None
+    SUPABASE = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY) if (
+        SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY and create_client
+    ) else None
+USE_SUPABASE = SUPABASE is not None
 AI_QUOTA = PersistentAiQuota(lambda: SUPABASE if USE_SUPABASE else None)
 
 # === Self-hosted AI background removal (Runpod Serverless worker) ===
@@ -532,7 +543,7 @@ def api_health():
                     (AI_REMOVE_PROVIDER in ('koukoutu', 'auto') and KOUKOUTU_API_KEY and requests))
     return no_cache_json({
         'status': 'success',
-        'persistence': 'supabase' if USE_SUPABASE else 'local',
+        'persistence': 'postgres' if POSTGRES_MODE else ('supabase' if USE_SUPABASE else 'local'),
         'ai_background_removal': ai_ready,
         'ai_provider': ('self-hosted-runpod' if AI_REMOVE_PROVIDER == 'runpod' else AI_REMOVE_PROVIDER) if ai_ready else 'not-configured',
         'ai_model': (AI_MODEL_NAME if AI_REMOVE_PROVIDER == 'runpod' else 'background-removal') if ai_ready else '',

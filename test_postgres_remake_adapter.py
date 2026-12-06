@@ -1,0 +1,66 @@
+"""Run only against the disposable CI PostgreSQL database."""
+import os
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
+from urllib.parse import urlsplit
+
+_test_dsn = urlsplit(os.environ.get("TEST_POSTGRES_DSN",""))
+_app_dsn = urlsplit(os.environ.get("DATABASE_URL",""))
+assert _test_dsn.hostname in ("localhost","127.0.0.1","::1"), "A disposable local test database is required"
+assert (_app_dsn.hostname, _app_dsn.port, _app_dsn.path) == (_test_dsn.hostname, _test_dsn.port, _test_dsn.path), "The app must target the same disposable database"
+
+import psycopg
+from psycopg.types.json import Jsonb
+
+
+DSN = os.environ['TEST_POSTGRES_DSN']
+parent = 'REMAKE-PG-' + uuid4().hex
+child = 'MK-' + uuid4().hex
+source = uuid4()
+base_hash, artwork_hash, revision_hash = 'b'*64, 'a'*64, 'c'*64
+profile = dict(sourceJobId=str(source), sku_id='fixture', width_mm=71.63, height_mm=149.61,
+               left_mm=12, top_mm=13, angle=90, copies=1, channel='1', spot_color='')
+design = dict(mode='pixel-v1', profile=profile, baseSha=base_hash, outputSha=artwork_hash,
+              outputPath='fixture-v2.png', proof={'alphaExpansion':False})
+
+with psycopg.connect(DSN) as db:
+    db.execute("""insert into public.orders
+        (id,customer_name,payment_method,model_id,model_name,style_id,style_name,unit_price,quantity,
+         total,status,print_path,created_at_unix) values (%s,'QA','cash','m','phone','s','case',
+         200,1,200,'已完成','fixture-v1.png',0)""", (parent,))
+    db.execute("""insert into public.print_jobs
+        (id,order_id,attempt_no,sku_id,artwork_path,artwork_sha256,artwork_token_nonce,profile_complete,
+         width_mm,height_mm,left_mm,top_mm,angle,copies,channel,spot_color,state)
+        values (%s,%s,1,'fixture','fixture-v1.png',%s,'nonce',true,71.63,149.61,12,13,90,1,'1','','COMPLETED')""",
+        (source,parent,base_hash))
+    db.execute("""insert into public.order_design_versions
+        (order_id,version,document,actor,request_id,content_hash) values (%s,2,%s,'qa','revision',%s)""",
+        (parent,Jsonb(design),revision_hash))
+
+
+from postgres_data import PostgresData
+adapter = PostgresData(os.environ['DATABASE_URL'])
+def create(_):
+    return adapter.rpc('create_remanufacture_order',{
+        'p_parent':parent,'p_version':2,'p_hash':revision_hash,'p_child':child,
+        'p_actor':'qa','p_document':design,'p_child_hash':revision_hash
+    }).execute().data
+
+
+with ThreadPoolExecutor(2) as workers:
+    first, second = workers.map(create, range(2))
+assert first['id'] == second['id'] and first['order_id'] == child
+assert first['artwork_sha256'] == artwork_hash and first['manual_independent']
+with psycopg.connect(DSN) as db:
+    assert db.execute('select remake_source_id,total,unit_price from public.orders where id=%s',(child,)).fetchone() == (parent,0,0)
+    assert db.execute('select count(*) from public.print_jobs where order_id=%s',(child,)).fetchone() == (1,)
+    assert db.execute('select count(*) from public.print_handoffs where order_id=%s',(child,)).fetchone() == (0,)
+    assert db.execute('select total,status from public.orders where id=%s',(parent,)).fetchone() == (200,'已完成')
+    claimed = adapter.rpc('claim_manual_reprint_send_if_safe',{
+        'p_job_id':first['id'],'p_artwork_token_nonce':'new-nonce',
+        'p_artwork_token_expires_at':'2099-01-01T00:00:00Z','p_device_id':'fixture'
+    }).execute().data
+    assert claimed['ok'] and claimed['job']['state'] == 'SENDING'
+print('POSTGRES_REMANUFACTURE_ATOMIC_AND_IDEMPOTENT_OK')
+
+adapter.pool.close()
