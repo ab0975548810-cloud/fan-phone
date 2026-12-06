@@ -236,7 +236,7 @@
         let name=uploads.get(value.src);
         if(!name){
           name='layer-'+uploads.size;
-          let blob=localImages.get(value.src)?.blob;
+          let blob=localImages.get(value.src);
           if(!blob){
             const el=o.getElement(),bitmap=document.createElement('canvas');
             bitmap.width=el.naturalWidth||el.width;bitmap.height=el.naturalHeight||el.height;
@@ -473,7 +473,6 @@
         if(!selecting)return;
         selecting=false;updateSelectionMode();void extractAt(point);
       });
-      rebuildBackground();
       canvas.on('after:render',({ctx})=>{
         canvas.backgroundColor='transparent';
         if(!contour?.length||ctx?.canvas!==canvas.lowerCanvasEl)return;
