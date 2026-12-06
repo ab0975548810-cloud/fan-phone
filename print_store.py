@@ -867,8 +867,25 @@ class PrintStore:
                 "bounded_limit": limit, "truncated": more}
 
     def create_job(self, order, sku_id, profile, artwork_sha256, token_nonce):
+        if self.app.USE_SUPABASE:
+            postgres = self.app.SUPABASE
+            transaction = getattr(type(postgres), "print_order_transaction", None)
+            if transaction is not None:
+                # Share the callback lock from the first read through commit.
+                # Rendering and any vendor requests stay outside this transaction.
+                with transaction(postgres, order["id"]) as locked:
+                    return self._create_job(
+                        order, sku_id, profile, artwork_sha256, token_nonce, locked=locked)
+        return self._create_job(order, sku_id, profile, artwork_sha256, token_nonce)
+
+    def _create_job(self, order, sku_id, profile, artwork_sha256, token_nonce, *, locked=None):
         now = utcnow()
-        prior = self.latest_job(order["id"])
+        if locked is None:
+            prior = self.latest_job(order["id"])
+        else:
+            rows = (locked.print_jobs().select("*").eq("order_id", order["id"])
+                    .order("attempt_no", desc=True).limit(1).execute().data)
+            prior = rows[0] if rows else None
         if prior and prior["state"] in ACTIVE_STATES:
             return prior
         if prior and prior["state"] in ("PRINTING", "COMPLETED"):
@@ -894,6 +911,9 @@ class PrintStore:
             "updated_at": now, "prepared_at": now, "sent_at": None, "started_at": None,
             "completed_at": None, "canceled_at": None,
         }
+        if locked is not None:
+            locked.print_jobs().insert(row).execute()
+            return row
         if self.app.USE_SUPABASE:
             try:
                 self.app.SUPABASE.table("print_jobs").insert(row).execute()
