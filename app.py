@@ -544,6 +544,7 @@ def api_health():
     return no_cache_json({
         'status': 'success',
         'persistence': 'postgres' if POSTGRES_MODE else ('supabase' if USE_SUPABASE else 'local'),
+        'checkout_paused': os.environ.get('FAN_CUTOVER_PAUSE', '').strip() == '1',
         'ai_background_removal': ai_ready,
         'ai_provider': ('self-hosted-runpod' if AI_REMOVE_PROVIDER == 'runpod' else AI_REMOVE_PROVIDER) if ai_ready else 'not-configured',
         'ai_model': (AI_MODEL_NAME if AI_REMOVE_PROVIDER == 'runpod' else 'background-removal') if ai_ready else '',

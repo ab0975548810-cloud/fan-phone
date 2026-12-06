@@ -62,7 +62,9 @@ def post_worker_init(worker):
         install_print_center(app_module)
         # This recovers only durable Phase 3.3 markers and calls receiveTask;
         # startPrint/pushPrint remain outside the website workflow.
-        start_auto_dispatcher(app_module)
+        from cutover_guard import install as install_cutover_guard
+        if not install_cutover_guard(app_module):
+            start_auto_dispatcher(app_module)
         worker.log.info('Benfuwan security/performance/quality/AI/commerce/print middleware installed')
     except Exception:
         worker.log.exception('Failed to install Benfuwan security/performance middleware')
