@@ -1,4 +1,5 @@
 """Narrow PostgreSQL adapter for the application's existing table and RPC call sites."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -46,6 +47,27 @@ class PostgresData:
     def run(self, query, args):
         with self.pool.connection() as c:
             return [row[0] for row in c.execute(query,args).fetchall()]
+
+    @contextmanager
+    def print_order_transaction(self, order_id):
+        """Use the same per-order lock as print callbacks and send claims."""
+        with self.pool.connection() as connection, connection.transaction():
+            connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended('benfuwan:print-order:' || %s, 0))",
+                (order_id,),
+            )
+            yield _PrintOrderTransaction(connection)
+
+class _PrintOrderTransaction:
+    """Run only print-job queries on the already locked connection."""
+    def __init__(self, connection):
+        self.connection = connection
+
+    def print_jobs(self):
+        return Query(self, "print_jobs")
+
+    def run(self, query, args):
+        return [row[0] for row in self.connection.execute(query, args).fetchall()]
 
 @dataclass
 class Rpc:
