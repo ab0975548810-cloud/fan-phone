@@ -39,6 +39,17 @@ def _copy_layer_assets(app, child_id, document):
 def create(app, order_id, revision, actor):
     child_id = identity(order_id, revision["version"], revision["content_hash"])
     document = _copy_layer_assets(app, child_id, revision["document"])
+    artwork = artwork_document(document)
+    if not artwork.get("mockupPath"):
+        # Drafts saved before product previews were introduced are still
+        # finishable. Generate from the saved revision, never the parent card.
+        from pixel_extraction import preview
+        from pixel_order_designs import sha
+        raw = read(app, artwork["outputPath"])
+        if sha(raw) != artwork["outputSha"]:
+            raise ValueError("修改版生產圖雜湊不符")
+        artwork = {**artwork, "mockupPath": persist_asset(app, child_id, preview(raw))}
+        document = artwork if document.get("mode") == "pixel-v1" else {**document, "revisionPrint": artwork}
     child_hash = digest(document)
     if app.USE_SUPABASE:
         return app.SUPABASE.rpc("create_remanufacture_order", {
@@ -71,7 +82,6 @@ def create(app, order_id, revision, actor):
             AND json_extract(e.payload_json,'$.version')=? AND json_extract(e.payload_json,'$.versionHash')=?""",
             (order_id, revision["version"], revision["content_hash"])).fetchone():
             return None
-        artwork = artwork_document(document)
         profile = artwork["profile"]
         root = parent
         if artwork.get("mode") == "pixel-v1":
@@ -84,7 +94,7 @@ def create(app, order_id, revision, actor):
         now = utcnow()
         snapshot = {key: parent[key] for key in ("customer_name", "model_id", "model_name", "style_id", "style_name", "quantity")}
         child = dict(snapshot, id=child_id, payment_method="免付款（重製）", unit_price=0, total=0,
-                     status="待列印", print_path=artwork["outputPath"], mockup_path=artwork["outputPath"],
+                     status="待列印", print_path=artwork["outputPath"], mockup_path=artwork["mockupPath"],
                      created_at_unix=int(time.time()), remake_source_id=order_id,
                      remake_source_version=revision["version"], remake_source_hash=revision["content_hash"])
         db.execute("INSERT INTO orders (id,value) VALUES (?,?)", (child_id, json.dumps(child)))

@@ -115,6 +115,29 @@ def adjust_panel_test(browser, base, poll):
         restored=state();assert abs(restored['sx']-before['sx'])<.001 and restored['base']==before['base'],(restored,before)
         page.evaluate('redoCanvas()');poll(page,'() => !restoringHistory')
         page.evaluate("() => {canvas.setActiveObject(canvas.getObjects().find(o=>o.role==='sticker'));syncSelection()}")
+        # iPad-sized Safari cancellation can happen without a matching touchend.
+        # The next drag must start with a new identifier and release normally.
+        page.set_viewport_size({'width':820,'height':1180})
+        touch = page.evaluate("""() => {
+          const el=canvas.upperCanvasEl, r=el.getBoundingClientRect();
+          const p=canvas.getActiveObject().getCenterPoint();
+          const x=r.left+p.x*r.width/canvas.width,y=r.top+p.y*r.height/canvas.height;
+          function send(type,id,dx,ended=false){
+            const t={identifier:id,target:el,clientX:x+dx,clientY:y,pageX:x+dx,pageY:y};
+            const e=new Event(type,{bubbles:true,cancelable:true});
+            Object.assign(e,{touches:ended?[]:[t],changedTouches:[t],targetTouches:ended?[]:[t]});
+            el.dispatchEvent(e);
+          }
+          send('touchstart',71,0);
+          if(canvas.mainTouchId!==71)return {wrongStart:canvas.mainTouchId};
+          send('touchcancel',71,0,true);
+          const afterCancel=canvas.mainTouchId;
+          send('touchstart',72,0);send('touchmove',72,12);send('touchend',72,12,true);
+          return {afterCancel,end:canvas.mainTouchId,editor:getComputedStyle(document.getElementById('page-editor')).touchAction,
+            canvas:getComputedStyle(el).touchAction,outside:getComputedStyle(document.getElementById('page-home')).touchAction};
+        }""")
+        assert touch==dict(afterCancel=None,end=None,editor='manipulation',canvas='none',outside='auto'),touch
+        page.set_viewport_size({'width':390,'height':844})
         # Text uses the same uniform percentage without reflowing its box/font.
         page.evaluate("() => {window.__selectedPhoto=canvas.getActiveObject();const o=new fabric.Textbox('FAN',{width:70,fontSize:18,fontFamily:'jf-openhuninn',role:'text',left:50,top:50});canvas.add(o);canvas.setActiveObject(o);recordHistory();openAdjustSheet()}")
         text_before=page.evaluate("() => {const o=canvas.getActiveObject();return [o.width,o.height,o.fontSize,o.scaleX/o.scaleY]}")

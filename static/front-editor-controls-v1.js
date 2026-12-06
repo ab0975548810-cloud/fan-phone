@@ -60,7 +60,7 @@
     }
     syncAdjust();
   }
-  function updateObject(key,value,preview=false){
+  function updateObject(key,value,preview=false,gesture=false){
     const c=current(),o=c?.getActiveObject();if(!mayAdjust(c,o,fields[key][2])||(['width','height'].includes(key)&&!stretchable(o))){syncAdjust();return false;}
     const [min,max]=limits(key,c,o);
     if(typeof value==='string'&&!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value.trim())||!Number.isFinite(Number(value))||Number(value)<min-1e-7||Number(value)>max+1e-7){
@@ -72,8 +72,8 @@
     else if(key==='angle')o.rotate(value);
     else if(key==='opacity')o.set('opacity',value/100);
     else {center[key]=value;o.setPositionByOrigin(center,'center','center');}
-    if(key!=='opacity')c.fire(['scale','width','height'].includes(key)?'object:scaling':key==='angle'?'object:rotating':'object:moving',{target:o,axis:key==='width'?'x':key==='height'?'y':null});
-    window.BenfuwanEditableSticker?.syncAll(c);o.setCoords();c.requestRenderAll();syncAdjust();
+    if(key!=='opacity')c.fire(['scale','width','height'].includes(key)?'object:scaling':key==='angle'?'object:rotating':'object:moving',{target:o,axis:key==='width'?'x':key==='height'?'y':null,gesture});
+    if(!gesture){window.BenfuwanEditableSticker?.syncAll(c);o.setCoords();c.requestRenderAll();syncAdjust();}
     if(!preview)finishAdjustment();return true;
   }
   function syncAdjust(){
@@ -159,6 +159,7 @@
   function styles(){
     if(by('bf-editor-lock-css'))return;
     const s=document.createElement('style');s.id='bf-editor-lock-css';s.textContent=`
+      #page-editor,#page-editor .sheet-body{touch-action:manipulation}
       #bf-object-lock{flex:0 0 auto!important;min-width:54px!important;color:#bb4771!important}
       #bf-object-lock[aria-pressed="true"]{background:#ffe8f0!important;color:#bf285d!important}
       #bf-front-slot-actions{position:absolute;top:10px;right:9px;z-index:65;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px;max-width:75%}
@@ -276,6 +277,15 @@
   }
   function bindGestures(c){
     const el=c.upperCanvasEl;let state=null,blocked=false;
+    // Fabric 5 installs document touchend/touchmove for its single-finger drag
+    // but does not listen for touchcancel. Catch it even outside the canvas.
+    const events=new AbortController();
+    const capture={capture:true,passive:false,signal:events.signal};
+    const dispose=c.dispose;
+    c.dispose=function(){
+      events.abort();
+      return dispose.apply(this,arguments);
+    };
     const stop=e=>{e.preventDefault();e.stopImmediatePropagation();};
     // A terminated segment commits its last preview once; remaining fingers must
     // lift before Fabric may begin another drag. Selection changes never resume it.
@@ -288,21 +298,31 @@
       if(e.touches.length!==2)return;stop(e);blocked=true;finishAdjustment();
       const o=c.getActiveObject();if(!o)return;
       // Finish the single-finger segment before taking over Fabric's transform.
+      if(c._currentTransform?.actionPerformed)c._finalizeCurrentTransform(e);
       c._currentTransform=null;
       if(!mayAdjust(c,o,'canScale')&&!mayAdjust(c,o,'canRotate'))return;
       const start=pair(e);if(start.distance<1)return;
       beginAdjustment(c,o);state={o,distance:start.distance,gestureStartAngle:start.angle,objectStartAngle:o.angle||0,scale:values(o).scale};
-    },{capture:true,passive:false});
+    },capture);
     el.addEventListener('touchmove',e=>{
       if(!blocked)return;stop(e);if(!state)return;
       if(e.touches.length!==2||c!==current()||c.getActiveObject()!==state.o||restoringHistory){finish();return;}
       const now=pair(e),o=state.o;
-      if(mayAdjust(c,o,'canScale')){const [min,max]=limits('scale',c,o);updateObject('scale',Math.max(min,Math.min(max,state.scale*now.distance/Math.max(1,state.distance))),true);}
+      if(mayAdjust(c,o,'canScale')){const [min,max]=limits('scale',c,o);updateObject('scale',Math.max(min,Math.min(max,state.scale*now.distance/Math.max(1,state.distance))),true,true);}
       const rotationDelta=normalAngle(now.angle-state.gestureStartAngle);
-      if(mayAdjust(c,o,'canRotate'))updateObject('angle',normalAngle(state.objectStartAngle+rotationDelta),true);
-    },{capture:true,passive:false});
-    const end=e=>{if(!blocked)return;stop(e);if(e.type==='touchcancel'||e.touches.length<2)finish();if(!e.touches.length){blocked=false;if(c.mainTouchId!=null)c._onTouchEnd(e);}};
-    el.addEventListener('touchend',end,{capture:true,passive:false});el.addEventListener('touchcancel',end,{capture:true,passive:false});
+      if(mayAdjust(c,o,'canRotate'))updateObject('angle',normalAngle(state.objectStartAngle+rotationDelta),true,true);
+      o.setCoords();c.requestRenderAll();
+    },capture);
+    function end(e){
+      if(!blocked&&!(e.type==='touchcancel'&&c.mainTouchId!=null))return;
+      stop(e);
+      if(blocked&&(e.type==='touchcancel'||e.touches.length<2))finish();
+      if(e.touches.length)return;
+      blocked=false;
+      if(c.mainTouchId!=null)c._onTouchEnd(e);
+    }
+    document.addEventListener('touchend',end,capture);
+    document.addEventListener('touchcancel',end,capture);
   }
   function bind(c){
     if(!c||bound.has(c))return;
@@ -319,7 +339,13 @@
       const value=values(o).scale,[min,max]=limits('scale',c,o),factor=Math.max(min,Math.min(max,value))/value;
       if(Math.abs(factor-1)>1e-10){const center=o.getCenterPoint();o.set({scaleX:o.scaleX*factor,scaleY:o.scaleY*factor});o.setPositionByOrigin(center,'center','center');window.BenfuwanEditableSticker?.syncAll(c);o.setCoords();}
     });
-    for(const e of ['object:moving','object:scaling','object:rotating'])c.on(e,syncAdjust);
+    let syncing=false;
+    for(const e of ['object:moving','object:scaling','object:rotating'])c.on(e,event=>{
+      if(!event.transform && !event.gesture){syncAdjust();return;}
+      if(syncing||!by('sheet-adjust')?.classList.contains('show'))return;
+      syncing=true;
+      requestAnimationFrame(()=>{syncing=false;if(c===current())syncAdjust();});
+    });
     queueMicrotask(slots);
   }
   const oldInit=window.initCanvas;

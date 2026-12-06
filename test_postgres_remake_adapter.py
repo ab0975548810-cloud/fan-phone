@@ -21,7 +21,7 @@ base_hash, artwork_hash, revision_hash = 'b'*64, 'a'*64, 'c'*64
 profile = dict(sourceJobId=str(source), sku_id='fixture', width_mm=71.63, height_mm=149.61,
                left_mm=12, top_mm=13, angle=90, copies=1, channel='1', spot_color='')
 design = dict(mode='pixel-v1', profile=profile, baseSha=base_hash, outputSha=artwork_hash,
-              outputPath='fixture-v2.png', proof={'alphaExpansion':False})
+              outputPath='fixture-v2.png', mockupPath='fixture-new-thumbnail.png', proof={'alphaExpansion':False})
 
 with psycopg.connect(DSN) as db:
     db.execute("""insert into public.orders
@@ -52,7 +52,7 @@ with ThreadPoolExecutor(2) as workers:
 assert first['id'] == second['id'] and first['order_id'] == child
 assert first['artwork_sha256'] == artwork_hash and first['manual_independent']
 with psycopg.connect(DSN) as db:
-    assert db.execute('select remake_source_id,total,unit_price from public.orders where id=%s',(child,)).fetchone() == (parent,0,0)
+    assert db.execute('select remake_source_id,total,unit_price,print_path,mockup_path from public.orders where id=%s',(child,)).fetchone() == (parent,0,0,'fixture-v2.png','fixture-new-thumbnail.png')
     assert db.execute('select count(*) from public.print_jobs where order_id=%s',(child,)).fetchone() == (1,)
     assert db.execute('select count(*) from public.print_handoffs where order_id=%s',(child,)).fetchone() == (0,)
     assert db.execute('select total,status from public.orders where id=%s',(parent,)).fetchone() == (200,'已完成')

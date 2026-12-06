@@ -104,7 +104,11 @@ class RevisionReprintTests(unittest.TestCase):
                 new_id=response.json['orderId']
                 opened=self.fx.open(new_id)
                 self.assertEqual((opened['version'],len(opened['design']['objects'])),(1,2))
-                self.assertEqual(app.commerce.store.order(new_id)['remake_source_id'],child)
+                order_row=app.commerce.store.order(new_id)
+                self.assertEqual(order_row['remake_source_id'],child)
+                self.assertNotEqual(order_row['mockup_path'],order_row['print_path'])
+                with Image.open(io.BytesIO(self.client.get(f'/api/admin/order_file/{new_id}/preview').data)) as thumb:
+                    self.assertLessEqual(max(thumb.size),1200)
                 child=new_id
         self.assertEqual(app.commerce.read(),finance)
         self.assertEqual([path for path,_ in self.fx.fixture.fake.calls],[receive,receive])

@@ -500,6 +500,18 @@
     return output;
   }
 
+  function renderProductPreview(target, mask, preview, overlay = null) {
+    const scale = 1200 / Math.max(target.width, target.height);
+    const width = Math.max(1, Math.round(target.width * scale));
+    const height = Math.max(1, Math.round(target.height * scale));
+    const mockup = renderSourceFramePreview(target, mask, width, height);
+    const ownOverlay = !overlay && preview ? mapOverlayToPrintFrame(preview, width, height, 1) : null;
+    const image = overlay?.canvas || ownOverlay?.canvas;
+    if (image) mockup.getContext('2d').drawImage(image, 0, 0, width, height);
+    if (ownOverlay) ownOverlay.canvas.width = ownOverlay.canvas.height = 1;
+    return mockup;
+  }
+
   function ensurePreviewOverlay(target, url, retry = false) {
     const dpr = previewDpr();
     const key = [url, target.width, target.height, dpr].join('|');
@@ -540,6 +552,7 @@
     renderEditorGuide,
     renderPreviewFallback,
     renderSourceFramePreview,
+    renderProductPreview,
     ensureClip,
     ensurePreviewOverlay,
     renderPrint,
@@ -567,11 +580,7 @@
       document.getElementById('object-bar')?.classList.remove('show');
       const print = renderPrint(target, state.mask, width, height);
       const printData = withMetricScale(print.toDataURL('image/png'));
-      const scale = 1200 / Math.max(target.width, target.height);
-      const frameWidth = Math.round(target.width * scale), frameHeight = Math.round(target.height * scale);
-      const mockup = renderSourceFramePreview(target, state.image, frameWidth, frameHeight);
-      const g = mockup.getContext('2d');
-      if (overlayState.overlay) g.drawImage(overlayState.overlay.canvas, 0, 0, mockup.width, mockup.height);
+      const mockup = renderProductPreview(target, state.image, null, overlayState.overlay);
       const mockupData = mockup.toDataURL('image/png');
       print.width = print.height = 1;
       mockup.width = mockup.height = 1;

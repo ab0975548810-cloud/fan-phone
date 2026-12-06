@@ -1221,13 +1221,14 @@ class PrintService:
         return updated
 
     def _sync_order(self, job):
-        if job.get("manual_independent"):
+        independent = job.get("manual_independent")
+        if independent and (not job["order_id"].startswith("MK-") or job.get("attempt_no") != 1):
             return
         target = "列印中" if job.get("state") == "PRINTING" else ("已完成" if job.get("state") == "COMPLETED" else "")
         if not target:
             return
         order = self.app.commerce.store.order(job["order_id"])
-        if not order or order.get("status") == "作廢":
+        if not order or order.get("status") == "作廢" or (independent and not order.get("remake_source_id")):
             return
         if target == "列印中" and order.get("status") == "已完成":
             return

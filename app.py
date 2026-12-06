@@ -1057,9 +1057,14 @@ def admin_order_file(order_id, kind):
                 return no_cache_json({'status':'error','msg':'找不到圖片'}, 404)
             from design_sources import read
             from pixel_extraction import preview as lightweight_preview
-            raw = read(sys.modules[__name__], order['print_path'])
-            if kind == 'preview':
-                raw = lightweight_preview(raw)
+            print_path = order['print_path']
+            preview_path = order.get('mockup_path')
+            if kind == 'preview' and preview_path and preview_path != print_path:
+                raw = read(sys.modules[__name__], preview_path)
+            else:
+                raw = read(sys.modules[__name__], print_path)
+                if kind == 'preview':
+                    raw = lightweight_preview(raw)
             response = Response(raw, mimetype='image/png')
             response.headers['Cache-Control'] = 'private, no-store'
             response.headers['X-Content-Type-Options'] = 'nosniff'

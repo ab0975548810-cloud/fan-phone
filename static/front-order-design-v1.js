@@ -147,14 +147,24 @@
       await startEditor(false);
       restoringHistory=true;
       canvas.setDimensions(d.logicalCanvas);
-      // Preflight actual decoding so Fabric cannot silently drop missing images.
-      const images=[];const scan=items=>{for(const o of items||[]){if(o.type==='image')images.push(o.src);scan(o.objects);if(o.clipPath)scan([o.clipPath]);}};scan(d.objects);
-      await Promise.all([...new Set(images)].map(url=>new Promise((resolve,reject)=>{const im=new Image();im.onload=resolve;im.onerror=()=>reject(Error('原始素材無法解碼，設計尚未開啟'));im.src=url;})));
-      await new Promise(resolve=>canvas.loadFromJSON({...d,objects:d.objects.concat(d.emptyTemplateSlots||[],d.editorGuides||[]),templateState:d.editorState},resolve));
-      if(canvas.getObjects().length!==d.objects.length+(d.emptyTemplateSlots||[]).length+(d.editorGuides||[]).length)throw Error('圖層未完整恢復');
+      const editor=canvas;
+      const clip=BenfuwanPrintMask.ensureClip(editor,ctx.filmFrame?ctx.maskUrl:ctx.printLineUrl,false,ctx.filmFrame);
+      const objects=d.objects.concat(d.emptyTemplateSlots||[],d.editorGuides||[]);
+      // Fabric already loads and decodes the assets. Check nested groups and
+      // clip paths too, since Fabric may silently drop an undecodable child.
+      const restored=(expected,actual)=>expected.length===actual.length&&expected.every((o,i)=>{
+        const layer=actual[i];
+        return o.type===layer?.type&&(!o.objects||restored(o.objects,layer.getObjects?.()||[]))&&
+          (!o.clipPath||restored([o.clipPath],[layer.clipPath]));
+      });
+      await Promise.all([clip,new Promise((resolve,reject)=>editor.loadFromJSON(
+        {...d,objects,templateState:d.editorState},()=>restored(objects,editor.getObjects())?
+          resolve():reject(Error('原始素材無法解碼，圖層未完整恢復'))
+      ))]);
       const restoreSources=(objects,assets)=>{for(const o of objects){if(o.orderOutlineSourceId){const a=assets?.find(a=>a.id===o.orderOutlineSourceId);if(!a)throw Error('描邊原始素材缺失');o.aiOutlineSource=a.src;}restoreSources(o._objects||o.objects||[],assets);}};restoreSources(canvas.getObjects(),d.sourceAssets);
       if(d.layer_contract_version){const state=structuredClone(d.editorState);restoreSources(state.initial,state.sourceAssets);canvas.layer_contract_version=d.layer_contract_version;canvas.templateState=BenfuwanMultilayer.freeze(state);}
       rehydrateCanvas();await core().textFonts(canvas);await core().rehydrate(canvas);
+      // loadFromJSON clears the Canvas clip; reapply the already decoded guide.
       await BenfuwanPrintMask.ensureClip(canvas,ctx.filmFrame?ctx.maskUrl:ctx.printLineUrl,false,ctx.filmFrame);
       restoringHistory=false;historyStack=[];historyIndex=-1;recordHistory(true);renderLayerList();canvas.renderAll();
       window.BenfuwanEditorAccess?.fitCanvas?.();
