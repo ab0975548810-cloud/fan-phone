@@ -2,6 +2,7 @@
 import os
 import sys
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -17,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from print_store import PrintStore
+from postgres_data import PostgresData
+from print_store import PrintConflict, PrintStore
 
 
 DSN = os.environ["TEST_POSTGRES_DSN"]
@@ -550,7 +552,7 @@ class _PostgresSupabaseAdapter:
         return _PostgresRpcQuery(name, params)
 
 
-def race_real_create_job_and_callback(index):
+def race_real_create_job_and_callback(adapter, index, status, first=None):
     """Race the production store service path, not only raw SQL constraints."""
     order_id = f"create-job-callback-race-{index}"
     old_id = str(uuid.uuid4())
@@ -561,36 +563,55 @@ def race_real_create_job_and_callback(index):
             values (%s,%s,1,'fixture.png','old','FAILED',%s)""",
                    (old_id, order_id, f"create-race-old-task-{index}"))
 
-    store = PrintStore(SimpleNamespace(
-        USE_SUPABASE=True,
-        SUPABASE=_PostgresSupabaseAdapter(),
-    ))
+    store = PrintStore(SimpleNamespace(USE_SUPABASE=True, SUPABASE=adapter))
     barrier = threading.Barrier(2)
 
     def create_retry():
-        barrier.wait()
-        return store.create_job(
-            {"id": order_id, "print_path": "fixture.png"},
-            "", None, "0" * 64, f"create-race-nonce-{index}",
-        )
+        if first is None:
+            barrier.wait(timeout=5)
+        try:
+            return store.create_job(
+                {"id": order_id, "print_path": "fixture.png"},
+                "", None, "0" * 64, f"create-race-nonce-{index}",
+            )
+        except PrintConflict as exc:
+            assert status == "2" and exc.code == "REPRINT_REQUIRED"
+            return None
 
     def physical_callback():
-        barrier.wait()
-        return store.apply_task_callback(
-            old_id, "1", "physical activity concurrent with retry creation")
+        if first is None:
+            barrier.wait(timeout=5)
+        return store.apply_task_callback(old_id, status, "physical activity at retry creation")
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        create_result, callback_result = list(pool.map(
-            lambda fn: fn(), (create_retry, physical_callback)))
+    if first == "callback":
+        callback_result = physical_callback()
+        create_result = create_retry()
+    elif first == "prepare":
+        create_result = create_retry()
+        callback_result = physical_callback()
+    else:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            retry_future = pool.submit(create_retry)
+            callback_future = pool.submit(physical_callback)
+            create_result = retry_future.result()
+            callback_result = callback_future.result()
 
-    assert isinstance(create_result, dict), create_result
     assert isinstance(callback_result.get("job"), dict), callback_result
     with psycopg.connect(DSN, row_factory=dict_row) as db:
         rows = [dict(row) for row in db.execute("""select * from public.print_jobs
             where order_id=%s order by attempt_no""", (order_id,)).fetchall()]
-    assert rows[0]["started_at"] is not None, rows
-    assert rows[0]["vendor_raw_status"] == "1", rows
+    physical_at = "started_at" if status == "1" else "completed_at"
+    assert rows[0][physical_at] is not None, rows
+    assert rows[0]["vendor_raw_status"] == status, rows
     assert len(rows) in (1, 2), rows
+    if first == "callback":
+        assert len(rows) == 1, rows
+    elif first == "prepare":
+        assert len(rows) == 2, rows
+    if create_result is None:
+        assert status == "2" and len(rows) == 1, rows
+    else:
+        assert str(rows[-1]["id"]) == create_result["id"], (rows, create_result)
     if len(rows) == 2:
         assert rows[1]["state"] in ("CANCELED", "UNKNOWN"), rows
         assert rows[1]["ambiguous_operation"] == "prior_attempt_activity", rows
@@ -605,11 +626,56 @@ def race_real_create_job_and_callback(index):
             where order_id=%s and state='SENDING'""", (order_id,)).fetchone()[0]
     assert sending == 0, rows
     assert not any(row["state"] == "PREPARED" for row in rows), rows
-    assert rows[-1]["state"] in ("CANCELED", "UNKNOWN", "PRINTING"), rows
+    assert rows[-1]["state"] in ("CANCELED", "UNKNOWN", "PRINTING", "COMPLETED"), rows
 
 
-for race_index in range(20):
-    race_real_create_job_and_callback(race_index)
+def verify_prepare_waits_for_callback_lock(adapter):
+    order_id = "prepare-advisory-lock-" + uuid.uuid4().hex
+    store = PrintStore(SimpleNamespace(USE_SUPABASE=True, SUPABASE=adapter))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with psycopg.connect(DSN) as holder:
+            holder.execute(
+                "select pg_advisory_xact_lock(hashtextextended('benfuwan:print-order:' || %s, 0))",
+                (order_id,),
+            )
+            request = pool.submit(store.create_job,
+                                  {"id": order_id, "print_path": "fixture.png"},
+                                  "", None, "0" * 64, "qa-" + uuid.uuid4().hex)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and not request.done():
+                waiting = holder.execute("""
+                    select exists (
+                        select from pg_locks h
+                        join pg_locks w using (locktype, database, classid, objid, objsubid)
+                        where h.pid=pg_backend_pid() and h.locktype='advisory'
+                            and h.granted and not w.granted
+                    )
+                """).fetchone()[0]
+                if waiting:
+                    break
+                time.sleep(.02)
+            else:
+                raise AssertionError("Print preparation did not wait for the callback order lock")
+            assert holder.execute(
+                "select count(*) from public.print_jobs where order_id=%s", (order_id,)
+            ).fetchone()[0] == 0
+        assert request.result(timeout=5)["state"] == "PREPARED"
+    with psycopg.connect(DSN) as db:
+        db.execute("delete from public.print_jobs where order_id=%s", (order_id,))
+
+
+# Exercise the actual production adapter, not the compatibility shim.
+adapter = PostgresData(os.environ.get("TEST_PRINT_APP_DSN", DSN))
+try:
+    verify_prepare_waits_for_callback_lock(adapter)
+    for i, (first, status) in enumerate(
+        (("callback", "1"), ("callback", "2"), ("prepare", "1"), ("prepare", "2"))
+    ):
+        race_real_create_job_and_callback(adapter, i, status, first)
+    for i in range(4, 64):
+        race_real_create_job_and_callback(adapter, i, "1" if i % 2 else "2")
+finally:
+    adapter.pool.close()
 print("PRINT_RETRY_POSTGRES_CONCURRENCY_OK")
 
 
