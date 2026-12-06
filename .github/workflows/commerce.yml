@@ -30,8 +30,14 @@ jobs:
       - name: PostgreSQL schema, privileges, rollback and concurrency
         env:
           TEST_POSTGRES_DSN: postgresql://postgres:test-only@localhost:5432/commerce_test
+          TEST_PRINT_APP_DSN: postgresql://service_role:print-ci-only@localhost:5432/commerce_test
         run: |
           python .github/tests/setup_commerce_postgres.py
+          python - <<'PYCI'
+          import os, psycopg
+          with psycopg.connect(os.environ["TEST_POSTGRES_DSN"]) as db:
+              db.execute("ALTER ROLE service_role LOGIN PASSWORD 'print-ci-only'")
+          PYCI
           python .github/tests/test_ai_quota_postgres.py
           python test_commerce.py
 
