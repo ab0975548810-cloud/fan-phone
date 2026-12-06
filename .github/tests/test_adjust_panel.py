@@ -137,6 +137,8 @@ def adjust_panel_test(browser, base, poll):
             canvas:getComputedStyle(el).touchAction,outside:getComputedStyle(document.getElementById('page-home')).touchAction};
         }""")
         assert touch==dict(afterCancel=None,end=None,editor='manipulation',canvas='none',outside='auto'),touch
+        viewport=page.locator('meta[name=viewport]').get_attribute('content')
+        assert 'user-scalable=no' not in viewport and 'maximum-scale=1' not in viewport,viewport
         page.set_viewport_size({'width':390,'height':844})
         # Text uses the same uniform percentage without reflowing its box/font.
         page.evaluate("() => {window.__selectedPhoto=canvas.getActiveObject();const o=new fabric.Textbox('FAN',{width:70,fontSize:18,fontFamily:'jf-openhuninn',role:'text',left:50,top:50});canvas.add(o);canvas.setActiveObject(o);recordHistory();openAdjustSheet()}")

@@ -9,7 +9,7 @@
   const order=decodeURIComponent(location.pathname.split('/').pop()),root='/api/admin/order-design/'+encodeURIComponent(order)+'/pixel';
   let work,busy=false,dirty=false,generation=0,checkpointQueued=false,durableGeneration=-1;
   let productClip=null,printGuideReady=false;
-  let checkpointWrite=Promise.resolve(), recoveryReady=false, recoveryUnavailable=false;
+  let checkpointWrite=Promise.resolve(), recoveryReady=false, recoveryUnavailable=false, checkpointScene=null;
   const localImages=new Map();
   const recoveryBytes=new WeakMap();
   const props=()=>CUSTOM_PROPS.concat(['pixelErase','pixelExtractionMask','pixelExtractionBounds','pixelExtractionMaskKey','pixelBackdrop']);
@@ -18,14 +18,17 @@
     const el=document.getElementById('pixel-recovery');
     if(el)el.textContent=recoveryUnavailable?'本機草稿暫存失敗，請先儲存修改再離開。':dirty?(durableGeneration===generation?'已暫存至此裝置。重新載入後可繼續編輯。':'正在暫存本機草稿…'):'';
   };
-  function checkpoint(){
-    if(!recoveryReady||!dirty||checkpointQueued)return;
+  function checkpoint(scene=null){
+    if(!recoveryReady||!dirty)return;
+    checkpointScene=scene;
+    if(checkpointQueued)return;
     checkpointQueued=true;reportRecovery();
     queueMicrotask(()=>{
       checkpointQueued=false;
+      const scene=checkpointScene;checkpointScene=null;
       if(!dirty||restoringHistory||!canvas)return;
-      const objects=canvas.getObjects().map(o=>o.toObject(props()));
-      const serialized=JSON.stringify(objects);
+      const objects=scene?JSON.parse(scene).objects:canvas.getObjects().map(o=>o.toObject(props()));
+      const serialized=scene||JSON.stringify(objects);
       const assets=[...localImages].filter(([url])=>serialized.includes(url));
       const captured=generation,hash=work.hash;
       checkpointWrite=checkpointWrite.catch(()=>{}).then(async()=>{
@@ -223,7 +226,7 @@
       busy=false;pruneImages();
     }
   }
-  function mark(){dirty=true;generation++;checkpoint();}
+  function mark(scene){dirty=true;generation++;checkpoint(typeof scene==='string'?scene:null);}
   async function rasterObject(o,form,uploads){
     const value=o.toObject(props());
     if(o.type==='image' && !/^data:image\/png;base64,/.test(value.src)){
@@ -429,7 +432,7 @@
         finally{
           canvas.backgroundImage=background;
           canvas.clipPath=clip;
-          if(recoveryReady&&historyStack[historyIndex]!==previous)mark();
+          if(recoveryReady&&historyStack[historyIndex]!==previous)mark(historyStack[historyIndex]);
           pruneImages();
         }
       };
