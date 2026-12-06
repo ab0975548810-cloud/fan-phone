@@ -1,0 +1,453 @@
+{
+  "tables": {
+    "print_jobs": {
+      "id": "uuid",
+      "order_id": "text",
+      "attempt_no": "integer",
+      "sku_id": "text",
+      "vendor_taskid": "text",
+      "artwork_path": "text",
+      "artwork_sha256": "text",
+      "artwork_token_nonce": "text",
+      "artwork_token_expires_at": "timestamp with time zone",
+      "profile_complete": "boolean",
+      "width_mm": "numeric(9,3)",
+      "height_mm": "numeric(9,3)",
+      "left_mm": "numeric(9,3)",
+      "top_mm": "numeric(9,3)",
+      "copies": "integer",
+      "spot_color": "text",
+      "channel": "text",
+      "angle": "numeric(9,3)",
+      "device_id": "text",
+      "state": "text",
+      "vendor_raw_status": "text",
+      "vendor_raw_message": "text",
+      "ambiguous_operation": "text",
+      "last_error": "text",
+      "reconcile_count": "integer",
+      "last_reconciled_at": "timestamp with time zone",
+      "created_at": "timestamp with time zone",
+      "updated_at": "timestamp with time zone",
+      "prepared_at": "timestamp with time zone",
+      "sent_at": "timestamp with time zone",
+      "started_at": "timestamp with time zone",
+      "completed_at": "timestamp with time zone",
+      "canceled_at": "timestamp with time zone",
+      "manual_independent": "boolean"
+    },
+    "print_handoffs": {
+      "id": "uuid",
+      "order_id": "text",
+      "request_key": "text",
+      "marker_version": "text",
+      "state": "text",
+      "attempt_count": "integer",
+      "next_attempt_at": "timestamp with time zone",
+      "lease_token": "uuid",
+      "lease_expires_at": "timestamp with time zone",
+      "prepared_job_id": "uuid",
+      "last_error_code": "text",
+      "last_error_at": "timestamp with time zone",
+      "created_at": "timestamp with time zone",
+      "updated_at": "timestamp with time zone"
+    },
+    "app_store": {
+      "key": "text",
+      "value": "jsonb",
+      "updated_at": "timestamp with time zone"
+    },
+    "printer_status_events": {
+      "id": "uuid",
+      "event_key": "text",
+      "device_id": "text",
+      "raw_status": "text",
+      "raw_message": "text",
+      "payload_json": "jsonb",
+      "created_at": "timestamp with time zone"
+    },
+    "print_events": {
+      "id": "uuid",
+      "job_id": "uuid",
+      "event_key": "text",
+      "event_type": "text",
+      "raw_status": "text",
+      "raw_message": "text",
+      "payload_json": "jsonb",
+      "created_at": "timestamp with time zone"
+    },
+    "order_design_versions": {
+      "order_id": "text",
+      "version": "integer",
+      "document": "jsonb",
+      "actor": "text",
+      "request_id": "text",
+      "content_hash": "text",
+      "created_at": "timestamp with time zone"
+    },
+    "print_handoff_control": {
+      "singleton": "boolean",
+      "release_cutoff": "timestamp with time zone"
+    },
+    "production_profiles": {
+      "sku_id": "text",
+      "width_mm": "numeric(9,3)",
+      "height_mm": "numeric(9,3)",
+      "left_mm": "numeric(9,3)",
+      "top_mm": "numeric(9,3)",
+      "copies": "integer",
+      "spot_color": "text",
+      "channel": "text",
+      "angle": "numeric(9,3)",
+      "active": "boolean",
+      "created_at": "timestamp with time zone",
+      "updated_at": "timestamp with time zone"
+    },
+    "orders": {
+      "id": "text",
+      "customer_name": "text",
+      "payment_method": "text",
+      "model_id": "text",
+      "model_name": "text",
+      "style_id": "text",
+      "style_name": "text",
+      "unit_price": "integer",
+      "quantity": "integer",
+      "total": "integer",
+      "status": "text",
+      "design_json": "jsonb",
+      "print_path": "text",
+      "mockup_path": "text",
+      "created_at_unix": "bigint",
+      "created_at": "timestamp with time zone",
+      "remake_source_id": "text",
+      "remake_source_version": "integer",
+      "remake_source_hash": "text"
+    },
+    "ai_usage_events": {
+      "id": "uuid",
+      "request_id": "uuid",
+      "client_hash": "text",
+      "ip_hash": "text",
+      "state": "text",
+      "counted": "boolean",
+      "runpod_job_id": "text",
+      "created_at": "timestamp with time zone",
+      "submitted_at": "timestamp with time zone",
+      "finished_at": "timestamp with time zone"
+    },
+    "print_requests": {
+      "request_key": "text",
+      "operation": "text",
+      "job_id": "uuid",
+      "request_hash": "text",
+      "status": "text",
+      "response_json": "jsonb",
+      "created_at": "timestamp with time zone",
+      "updated_at": "timestamp with time zone"
+    },
+    "print_order_bindings": {
+      "order_id": "text",
+      "sku_id": "text",
+      "source": "text",
+      "created_at": "timestamp with time zone",
+      "updated_at": "timestamp with time zone"
+    }
+  },
+  "pk": {
+    "app_store": [
+      "key"
+    ],
+    "production_profiles": [
+      "sku_id"
+    ],
+    "print_events": [
+      "id"
+    ],
+    "printer_status_events": [
+      "id"
+    ],
+    "print_requests": [
+      "request_key"
+    ],
+    "print_jobs": [
+      "id"
+    ],
+    "print_order_bindings": [
+      "order_id"
+    ],
+    "ai_usage_events": [
+      "id"
+    ],
+    "print_handoff_control": [
+      "singleton"
+    ],
+    "print_handoffs": [
+      "id"
+    ],
+    "order_design_versions": [
+      "order_id",
+      "version"
+    ],
+    "orders": [
+      "id"
+    ]
+  },
+  "rpc": {
+    "create_remanufacture_order": {
+      "args": [
+        "p_parent",
+        "p_version",
+        "p_hash",
+        "p_child",
+        "p_actor",
+        "p_document",
+        "p_child_hash"
+      ],
+      "types": [
+        "text",
+        "integer",
+        "text",
+        "text",
+        "text",
+        "jsonb",
+        "text"
+      ],
+      "many": false
+    },
+    "release_ai_usage": {
+      "args": [
+        "p_request_id"
+      ],
+      "types": [
+        "uuid"
+      ],
+      "many": false
+    },
+    "reserve_ai_usage": {
+      "args": [
+        "p_request_id",
+        "p_client_hash",
+        "p_ip_hash"
+      ],
+      "types": [
+        "uuid",
+        "text",
+        "text"
+      ],
+      "many": false
+    },
+    "mark_ai_usage_submitted": {
+      "args": [
+        "p_request_id",
+        "p_runpod_job_id"
+      ],
+      "types": [
+        "uuid",
+        "text"
+      ],
+      "many": false
+    },
+    "finish_ai_usage": {
+      "args": [
+        "p_request_id",
+        "p_state"
+      ],
+      "types": [
+        "uuid",
+        "text"
+      ],
+      "many": false
+    },
+    "get_ai_usage_diagnostics": {
+      "args": null,
+      "types": null,
+      "many": false
+    },
+    "claim_print_send_if_safe": {
+      "args": [
+        "p_job_id",
+        "p_artwork_token_nonce",
+        "p_artwork_token_expires_at",
+        "p_device_id"
+      ],
+      "types": [
+        "uuid",
+        "text",
+        "timestamp with time zone",
+        "text"
+      ],
+      "many": false
+    },
+    "apply_print_callback_safely": {
+      "args": [
+        "p_job_id",
+        "p_status",
+        "p_message"
+      ],
+      "types": [
+        "uuid",
+        "text",
+        "text"
+      ],
+      "many": false
+    },
+    "apply_print_reconcile_safely": {
+      "args": [
+        "p_job_id",
+        "p_matched",
+        "p_taskid",
+        "p_status",
+        "p_message",
+        "p_ambiguous"
+      ],
+      "types": [
+        "uuid",
+        "boolean",
+        "text",
+        "text",
+        "text",
+        "boolean"
+      ],
+      "many": false
+    },
+    "attest_print_unknown_missing": {
+      "args": [
+        "p_job_id",
+        "p_request_key",
+        "p_vendor_taskid",
+        "p_operator",
+        "p_confirmation"
+      ],
+      "types": [
+        "uuid",
+        "text",
+        "text",
+        "text",
+        "text"
+      ],
+      "many": false
+    },
+    "claim_print_handoffs": {
+      "args": [
+        "p_limit",
+        "p_lease_seconds"
+      ],
+      "types": [
+        "integer",
+        "integer"
+      ],
+      "many": true
+    },
+    "finish_print_handoff": {
+      "args": [
+        "p_id",
+        "p_lease_token",
+        "p_state",
+        "p_prepared_job_id",
+        "p_error_code",
+        "p_retry_seconds"
+      ],
+      "types": [
+        "uuid",
+        "uuid",
+        "text",
+        "uuid",
+        "text",
+        "integer"
+      ],
+      "many": false
+    },
+    "commerce_commit": {
+      "args": [
+        "p_revision",
+        "p_data",
+        "p_order",
+        "p_action"
+      ],
+      "types": [
+        "bigint",
+        "jsonb",
+        "jsonb",
+        "text"
+      ],
+      "many": false
+    },
+    "authorize_manual_reprint": {
+      "args": [
+        "p_order_id",
+        "p_request_key",
+        "p_request_hash",
+        "p_actor",
+        "p_order_status",
+        "p_seed",
+        "p_handoff_review"
+      ],
+      "types": [
+        "text",
+        "text",
+        "text",
+        "text",
+        "text",
+        "jsonb",
+        "boolean"
+      ],
+      "many": false
+    },
+    "approve_pixel_reprint": {
+      "args": [
+        "p_order",
+        "p_version",
+        "p_hash",
+        "p_key",
+        "p_actor",
+        "p_reason",
+        "p_cost"
+      ],
+      "types": [
+        "text",
+        "integer",
+        "text",
+        "text",
+        "text",
+        "text",
+        "integer"
+      ],
+      "many": false
+    },
+    "append_order_design_version": {
+      "args": [
+        "p_order",
+        "p_expected",
+        "p_document",
+        "p_actor",
+        "p_request",
+        "p_hash"
+      ],
+      "types": [
+        "text",
+        "integer",
+        "jsonb",
+        "text",
+        "text",
+        "text"
+      ],
+      "many": false
+    },
+    "claim_manual_reprint_send_if_safe": {
+      "args": [
+        "p_job_id",
+        "p_artwork_token_nonce",
+        "p_artwork_token_expires_at",
+        "p_device_id"
+      ],
+      "types": [
+        "uuid",
+        "text",
+        "timestamp with time zone",
+        "text"
+      ],
+      "many": false
+    }
+  }
+}

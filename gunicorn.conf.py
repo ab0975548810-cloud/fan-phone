@@ -34,7 +34,6 @@ def post_worker_init(worker):
         import app as app_module
         from passkey_auth import install as install_passkey_auth
         from security_perf import install as install_security
-        from supabase_resilience import install as install_supabase_resilience
         from admin_perf_patch import install as install_admin_perf
         from order_color_patch import install as install_order_colors
         from asset_category_patch import install as install_asset_categories
@@ -46,7 +45,9 @@ def post_worker_init(worker):
         from print_center import install as install_print_center, start_auto_dispatcher
         install_passkey_auth(app_module)
         install_security(app_module)
-        install_supabase_resilience(app_module)
+        if not app_module.POSTGRES_MODE:
+            from supabase_resilience import install as install_supabase_resilience
+            install_supabase_resilience(app_module)
         install_quality_perf(app_module)
         install_ai_runtime(app_module)
         install_admin_perf(app_module)
@@ -61,7 +62,9 @@ def post_worker_init(worker):
         install_print_center(app_module)
         # This recovers only durable Phase 3.3 markers and calls receiveTask;
         # startPrint/pushPrint remain outside the website workflow.
-        start_auto_dispatcher(app_module)
+        from cutover_guard import install as install_cutover_guard
+        if not install_cutover_guard(app_module):
+            start_auto_dispatcher(app_module)
         worker.log.info('Benfuwan security/performance/quality/AI/commerce/print middleware installed')
     except Exception:
         worker.log.exception('Failed to install Benfuwan security/performance middleware')
