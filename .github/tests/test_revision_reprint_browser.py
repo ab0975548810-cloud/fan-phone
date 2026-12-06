@@ -118,13 +118,15 @@ def run():
                 page.goto(editor)
                 wait(page,"document.querySelector('#order-design-status')?.textContent.includes('正在編輯 V2')",60000)
                 page.evaluate("()=>{const layer=canvas.getObjects()[0];layer.set('left',layer.left+7);canvas.fire('object:modified',{target:layer});}")
-                with mock.patch.dict(os.environ,{'ORDER_REMAKE_ENABLED':'true'}):
+                with mock.patch.dict(os.environ,{'ORDER_REMAKE_ENABLED':'true','ORDER_PIXEL_REPRINT_ENABLED':'true'}):
                     fx.fx.fixture.fake.responses['/api/Device/receiveTask']={'code':0,'data':{'taskid':'mk-browser-'+product,'status':0}}
                     with page.expect_response(lambda response:response.url.endswith('/revision/finish'),timeout=180000) as sent:
                         page.locator('#page-editor .done').dblclick()
                     assert sent.value.ok,sent.value.json()
-                    child=sent.value.json()['orderId']
                     page.wait_for_url(base+'/admin')
+                    children=[row for row in app.commerce.store.local_orders() if row.get('remake_source_id')==order]
+                    assert len(children)==1,children
+                    child=children[0]['id']
                     card=page.locator('.bf-order-card').filter(has_text=child)
                     card.get_by_text('重製訂單',exact=True).wait_for()
                     assert order in card.inner_text()
