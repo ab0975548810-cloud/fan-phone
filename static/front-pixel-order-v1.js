@@ -12,6 +12,7 @@
   let checkpointWrite=Promise.resolve(), recoveryReady=false, recoveryUnavailable=false, checkpointScene=null;
   const localImages=new Map();
   const recoveryBytes=new WeakMap();
+  let lastRemoved=null,backgroundState=null;
   const props=()=>CUSTOM_PROPS.concat(['pixelErase','pixelExtractionMask','pixelExtractionBounds','pixelExtractionMaskKey','pixelBackdrop']);
   const emit=(name,details={})=>window.dispatchEvent(new CustomEvent('pixel-editor-diagnostic',{detail:{name,...details}}));
   const reportRecovery=()=>{
@@ -131,7 +132,15 @@
     const masks=canvas.getObjects().filter(obj=>obj.pixelExtractionMask&&obj.type==='image');
     const backdrop=canvas.getObjects().find(obj=>obj.pixelBackdrop)?.pixelBackdrop;
     const w=canvas.getWidth(),h=canvas.getHeight();
+    const key=JSON.stringify([w,h,printGuideReady,backdrop,masks.map(obj=>[
+      obj.getSrc(),obj.left,obj.top,obj.width,obj.height,obj.scaleX,obj.scaleY
+    ])]);
+    if(backgroundState?.key===key){
+      if(canvas.backgroundImage!==backgroundState.image)canvas.setBackgroundImage(backgroundState.image);
+      return;
+    }
     if(!masks.length&&!backdrop){
+      backgroundState={key,image:originalBackground};
       canvas.setBackgroundImage(originalBackground,()=>canvas.requestRenderAll());
       return;
     }
@@ -169,6 +178,7 @@
       context.globalCompositeOperation='destination-over';context.drawImage(backdropBitmap,0,0,w,h);
     }
     context.globalCompositeOperation='source-over';
+    backgroundState={key,image:previewBackground};
     canvas.setBackgroundImage(previewBackground,()=>canvas.requestRenderAll());
   }
   function applyBackground(color,opacity){
@@ -347,6 +357,45 @@
     try{await BenfuwanRevisionReview.open({orderId:order,work:reviewed,prefix:'pixel',valid:()=>!dirty&&work.hash===reviewed.hash&&layers()===stamp});}
     catch(e){status(e.message);}
   }
+  async function restorePixelHistory(json, previousIndex){
+    const editor=canvas;
+    const expected=JSON.parse(json).objects;
+    const previous=editor.getObjects().slice();
+    const available=new Map();
+    for(const layer of new Set([...previous,...(lastRemoved?[lastRemoved]:[])])){
+      const key=JSON.stringify(layer.toDatalessObject(CUSTOM_PROPS));
+      const matches=available.get(key)||[];
+      matches.push(layer);available.set(key,matches);
+    }
+    restoringHistory=true;
+    try{
+      const missing=[],indices=[];
+      const layers=expected.map((serialized,index)=>{
+        const match=available.get(JSON.stringify(serialized))?.shift();
+        if(!match){missing.push(serialized);indices.push(index);}
+        return match;
+      });
+      if(missing.length)(await enliven(missing)).forEach((layer,index)=>{layers[indices[index]]=layer;});
+      if(canvas!==editor)return;
+      const renderOnAdd=editor.renderOnAddRemove;
+      editor.renderOnAddRemove=false;
+      try{
+        editor.discardActiveObject();
+        const retained=new Set(layers);
+        lastRemoved=previous.find(layer=>!retained.has(layer)&&layer.pixelExtractionBounds)||null;
+        for(const layer of previous)if(!retained.has(layer))editor.remove(layer);
+        layers.forEach((layer,index)=>{
+          if(!previous.includes(layer))editor.insertAt(layer,index);
+          else if(editor.item(index)!==layer)editor.moveTo(layer,index);
+        });
+        rehydrateCanvas();
+      }finally{editor.renderOnAddRemove=renderOnAdd;}
+      editor.requestRenderAll();renderLayerList();
+    }catch(error){
+      historyIndex=previousIndex;status(error.message);
+    }finally{restoringHistory=false;}
+  }
+
   async function boot(){
     showPage('page-editor');
     const finish=document.querySelector('#page-editor .done');finish.disabled=true;
@@ -443,13 +492,17 @@
       if(recovered)durableGeneration=generation;
       if(recovered||recoveryUnavailable)reportRecovery();
       for(const name of ['undoCanvas','redoCanvas']){
-        const original=window[name];
         window[name]=function(){
-          if(!busy&&!restoringHistory){
-            clearTimeout(historyTimer);
-            recordHistory();
-            return original.apply(this,arguments);
+          if(busy||restoringHistory)return;
+          clearTimeout(historyTimer);
+          recordHistory();
+          const previous=historyIndex;
+          const next=previous+(name==='undoCanvas'?-1:1);
+          if(next<0||next>=historyStack.length){
+            toast(next<0?'已經是最前一步':'沒有可重做的步驟');return;
           }
+          historyIndex=next;
+          void restorePixelHistory(historyStack[next],previous);
         };
       }
       const layerChanged=event=>{
@@ -459,7 +512,10 @@
         if(event.target?.pixelExtractionMask)rebuildBackground();
       };
       canvas.on('object:added',layerChanged);
-      canvas.on('object:removed',layerChanged);
+      canvas.on('object:removed',event=>{
+        if(!restoringHistory&&event.target?.pixelExtractionBounds)lastRemoved=event.target;
+        layerChanged(event);
+      });
       canvas.on('object:modified',mark);
       canvas.on('mouse:down',event=>{
         if(busy||event.target)return;
@@ -490,7 +546,7 @@
   window.addEventListener('pagehide',event=>{
     if(event.persisted)return;
     for(const [url] of localImages)URL.revokeObjectURL(url);
-    localImages.clear();
+    localImages.clear();lastRemoved=backgroundState=null;
     if(canvas){
       canvas.backgroundImage=null;
       canvas.dispose();

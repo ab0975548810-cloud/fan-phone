@@ -276,7 +276,7 @@
     activeSlotGuide=o;input.click();return true;
   }
   function bindGestures(c){
-    const el=c.upperCanvasEl;let state=null,blocked=false;
+    const el=c.upperCanvasEl;let state=null,blocked=false,lastTouch=null,moveFrame=0,pendingPair=null;
     // Fabric 5 installs document touchend/touchmove for its single-finger drag
     // but does not listen for touchcancel. Catch it even outside the canvas.
     const events=new AbortController();
@@ -284,45 +284,93 @@
     const dispose=c.dispose;
     c.dispose=function(){
       events.abort();
+      if(moveFrame)cancelAnimationFrame(moveFrame);
       return dispose.apply(this,arguments);
     };
     const stop=e=>{e.preventDefault();e.stopImmediatePropagation();};
     // A terminated segment commits its last preview once; remaining fingers must
     // lift before Fabric may begin another drag. Selection changes never resume it.
-    const finish=()=>{state=null;c._currentTransform=null;finishAdjustment();};
+    const finish=()=>{
+      if(moveFrame)cancelAnimationFrame(moveFrame);
+      moveFrame=0;
+      const pair=pendingPair;pendingPair=null;
+      if(pair&&state&&c===current()&&c.getActiveObject()===state.o&&!restoringHistory)applyGesture(pair);
+      state=null;c._currentTransform=null;finishAdjustment();
+    };
     for(const event of ['selection:created','selection:updated','selection:cleared'])c.on(event,()=>{if(state)finish();});
     c.on('object:removed',e=>{if(state?.o===e.target)finish();});
-    const pair=e=>{const [a,b]=e.touches;return {distance:Math.hypot(b.clientX-a.clientX,b.clientY-a.clientY),angle:Math.atan2(b.clientY-a.clientY,b.clientX-a.clientX)*180/Math.PI};};
+    const ownTouches=e=>Array.from(e.touches).filter(touch=>touch.target===el);
+    const pair=([a,b])=>{return {distance:Math.hypot(b.clientX-a.clientX,b.clientY-a.clientY),angle:Math.atan2(b.clientY-a.clientY,b.clientX-a.clientX)*180/Math.PI};};
     el.addEventListener('touchstart',e=>{
-      if(blocked){stop(e);if(e.touches.length!==2)finish();return;}
-      if(e.touches.length!==2)return;stop(e);blocked=true;finishAdjustment();
-      const o=c.getActiveObject();if(!o)return;
+      const touches=ownTouches(e);
+      lastTouch=touches.find(touch=>touch.identifier===c.mainTouchId)||touches[0]||lastTouch;
+      if(blocked){stop(e);if(touches.length!==2)finish();return;}
+      if(touches.length<2)return;
+      stop(e);blocked=true;finishAdjustment();
+      const o=c.getActiveObject();
       // Finish the single-finger segment before taking over Fabric's transform.
       if(c._currentTransform?.actionPerformed)c._finalizeCurrentTransform(e);
       c._currentTransform=null;
+      if(!o||touches.length!==2)return;
       if(!mayAdjust(c,o,'canScale')&&!mayAdjust(c,o,'canRotate'))return;
-      const start=pair(e);if(start.distance<1)return;
+      const start=pair(touches);if(start.distance<1)return;
       beginAdjustment(c,o);state={o,distance:start.distance,gestureStartAngle:start.angle,objectStartAngle:o.angle||0,scale:values(o).scale};
     },capture);
     el.addEventListener('touchmove',e=>{
       if(!blocked)return;stop(e);if(!state)return;
-      if(e.touches.length!==2||c!==current()||c.getActiveObject()!==state.o||restoringHistory){finish();return;}
-      const now=pair(e),o=state.o;
-      if(mayAdjust(c,o,'canScale')){const [min,max]=limits('scale',c,o);updateObject('scale',Math.max(min,Math.min(max,state.scale*now.distance/Math.max(1,state.distance))),true,true);}
-      const rotationDelta=normalAngle(now.angle-state.gestureStartAngle);
-      if(mayAdjust(c,o,'canRotate'))updateObject('angle',normalAngle(state.objectStartAngle+rotationDelta),true,true);
-      o.setCoords();c.requestRenderAll();
+      const touches=ownTouches(e);
+      if(touches.length!==2||c!==current()||c.getActiveObject()!==state.o||restoringHistory){finish();return;}
+      pendingPair=pair(touches);
+      if(!moveFrame)moveFrame=requestAnimationFrame(()=>{
+        moveFrame=0;
+        const latest=pendingPair;pendingPair=null;
+        if(latest&&state&&c===current()&&c.getActiveObject()===state.o&&!restoringHistory)applyGesture(latest);
+      });
     },capture);
-    function end(e){
-      if(!blocked&&!(e.type==='touchcancel'&&c.mainTouchId!=null))return;
-      stop(e);
-      if(blocked&&(e.type==='touchcancel'||e.touches.length<2))finish();
-      if(e.touches.length)return;
+    function applyGesture(now){
+      const o=state.o;
+      let changed=false;
+      if(mayAdjust(c,o,'canScale')){
+        const [min,max]=limits('scale',c,o);
+        const scale=Math.max(min,Math.min(max,state.scale*now.distance/state.distance));
+        if(Math.abs(scale-Math.abs(o.scaleX)/o.bfScaleBaseX*100)>1e-7)changed=updateObject('scale',scale,true,true);
+      }
+      const angle=normalAngle(state.objectStartAngle+normalAngle(now.angle-state.gestureStartAngle));
+      if(mayAdjust(c,o,'canRotate')&&Math.abs(normalAngle(angle-(o.angle||0)))>1e-7)
+        changed=updateObject('angle',angle,true,true)||changed;
+      if(changed){o.setCoords();c.requestRenderAll();}
+    }
+    function release(touch){
       blocked=false;
-      if(c.mainTouchId!=null)c._onTouchEnd(e);
+      if(c.mainTouchId==null)return;
+      // Fabric waits for the global touch list to empty. A finger on the
+      // toolbar must never keep the canvas drag bound to the old touch ID.
+      const e=new Event('touchend',{cancelable:true});
+      Object.defineProperties(e,{
+        target:{value:el},touches:{value:[]},changedTouches:{value:[touch||lastTouch]}
+      });
+      c._onTouchEnd(e);
+    }
+    function end(e){
+      if(!blocked&&c.mainTouchId==null)return;
+      const ended=Array.from(e.changedTouches).filter(touch=>touch.target===el);
+      const owned=ownTouches(e);
+      if(!ended.length&&!blocked)return;
+      if(blocked&&(e.type==='touchcancel'||owned.length<2))finish();
+      if(blocked&&owned.length){if(ended.length)stop(e);return;}
+      if(ended.length)stop(e);
+      if(!owned.length||!blocked&&e.type==='touchcancel')release(ended.find(touch=>touch.identifier===c.mainTouchId));
+    }
+    function interrupt(){
+      if(!blocked&&c.mainTouchId==null)return;
+      if(blocked)finish();
+      release(lastTouch);
     }
     document.addEventListener('touchend',end,capture);
     document.addEventListener('touchcancel',end,capture);
+    window.addEventListener('blur',interrupt,{signal:events.signal});
+    window.addEventListener('pagehide',interrupt,{signal:events.signal});
+    document.addEventListener('visibilitychange',()=>{if(document.hidden)interrupt();},{signal:events.signal});
   }
   function bind(c){
     if(!c||bound.has(c))return;

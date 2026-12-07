@@ -20,6 +20,8 @@ def gesture_regression(page, context, engine, poll, product):
             session.send('Input.dispatchTouchEvent', dict(type=kind, touchPoints=points))
         else:
             page.evaluate('([kind,points])=>gestureTouch(kind.toLowerCase(),points)', [kind, points])
+        if kind=='touchMove':
+            page.evaluate('() => new Promise(resolve=>requestAnimationFrame(resolve))')
 
     def state():
         return page.evaluate("() => {const o=canvas.getActiveObject();return {angle:o.angle,sx:o.scaleX,sy:o.scaleY,x:o.left,y:o.top,index:historyIndex}}")

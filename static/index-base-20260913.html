@@ -397,7 +397,7 @@ function initCanvas(){
 }
 function bindCanvasEvents(){
   canvas.on('selection:created',syncSelection);canvas.on('selection:updated',syncSelection);canvas.on('selection:cleared',()=>{$('object-bar').classList.remove('show')});
-  canvas.on('object:added',scheduleHistory);canvas.on('object:modified',()=>{scheduleHistory();renderLayerList()});canvas.on('object:removed',()=>{scheduleHistory();renderLayerList()});
+  canvas.on('object:added',scheduleHistory);canvas.on('object:modified',()=>{scheduleHistory();renderLayerList()});canvas.on('object:removed',()=>{scheduleHistory();if(!restoringHistory)renderLayerList()});
 }
 function syncSelection(){const o=canvas?.getActiveObject();if(!o){$('object-bar').classList.remove('show');return}$('object-bar').classList.add('show');$('replace-slot-btn').style.display=o.role==='slot-photo'?'block':'none';$('opacity-range').value=Math.round((o.opacity??1)*100);$('opacity-label').textContent=$('opacity-range').value+'%';$('angle-range').value=Math.round(o.angle||0);$('angle-label').textContent=Math.round(o.angle||0)+'°';renderLayerList()}
 function styleEditableObject(o){if(!o)return;o.set({cornerColor:'#ff6f9a',borderColor:'#ff6f9a',cornerStyle:'circle',transparentCorners:false,padding:2});o.setControlsVisibility?.({mt:false,mb:false,ml:false,mr:false})}
