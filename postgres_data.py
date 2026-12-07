@@ -48,6 +48,24 @@ class PostgresData:
         with self.pool.connection() as c:
             return [row[0] for row in c.execute(query,args).fetchall()]
 
+    def order_design_version_metadata(self, order_ids):
+        """Read only the fields needed on print cards and in print history."""
+        return self.run(
+            """
+            SELECT to_jsonb(metadata) FROM (
+                SELECT order_id, version, created_at, content_hash,
+                    document->>'mode' AS mode,
+                    document->>'outputSha' AS pixel_sha,
+                    document#>>'{revisionPrint,mode}' AS layered_mode,
+                    document#>>'{revisionPrint,outputSha}' AS layered_sha
+                FROM public.order_design_versions
+                WHERE order_id = ANY(%s::text[])
+                ORDER BY order_id, version DESC
+            ) AS metadata
+            """,
+            (list(order_ids),),
+        )
+
     @contextmanager
     def print_order_transaction(self, order_id):
         """Use the same per-order lock as print callbacks and send claims."""
