@@ -73,6 +73,8 @@ class Revisions:
         """Read list and history fields without loading full editor documents."""
         if not order_ids:
             return []
+        if getattr(self.app, 'POSTGRES_MODE', False):
+            return self.app.SUPABASE.order_design_version_metadata(order_ids)
         if self.app.USE_SUPABASE:
             fields = ('order_id,version,created_at,content_hash,mode:document->>mode,'
                       'pixel_sha:document->>outputSha,layered_mode:document->revisionPrint->>mode,'

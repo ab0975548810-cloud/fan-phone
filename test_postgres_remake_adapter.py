@@ -64,3 +64,59 @@ with psycopg.connect(DSN) as db:
 print('POSTGRES_REMANUFACTURE_ATOMIC_AND_IDEMPOTENT_OK')
 
 adapter.pool.close()
+
+# The actual back-office routes must keep reading version metadata after cutover.
+# Original rows and MK revisions use the same read path. No vendor is contacted.
+import requests
+
+def forbid_network(*args, **kwargs):
+    raise AssertionError('unexpected vendor or storage request in isolated summary test')
+
+requests.Session.request = forbid_network
+os.environ.update(FLASK_SECRET_KEY='synthetic-print-summary-key',
+                  FILE_STORAGE_BACKEND='r2', R2_ROLLBACK_MIRROR='false',
+                  YUN_PRINT_ENABLED='false', YUN_AUTO_PRINT_ENABLED='false')
+import app
+import commerce_patch
+import print_center
+
+assert app.POSTGRES_MODE
+commerce_patch.install(app)
+print_center.install(app)
+with psycopg.connect(DSN) as db:
+    db.execute("""
+        INSERT INTO public.order_design_versions
+            (order_id, version, document, actor, request_id, content_hash)
+        VALUES (%s, 3, %s, 'qa', 'layered-summary', %s)
+        """, (parent, Jsonb({'revisionPrint': {'mode': 'layered-v1', 'outputSha': 'd'*64},
+                             'objects': [{'text': 'must not be returned'}]}), 'e'*64))
+
+client = app.app.test_client()
+summary_path = '/api/admin/print/order-summaries'
+query = {'order_ids': ','.join((parent, child))}
+assert client.get(summary_path, query_string=query).status_code == 401
+with client.session_transaction() as session:
+    session['logged_in'] = True
+response = client.get(summary_path, query_string=query)
+assert response.status_code == 200, response.get_json()
+summaries = response.get_json()['jobs']
+assert set(summaries) == {parent, child}
+assert summaries[parent]['job']['id'] == str(source)
+assert summaries[parent]['job']['state'] == 'COMPLETED'
+assert summaries[parent]['latest_production']['version'] == 3
+assert summaries[parent]['latest_production']['production_url'].endswith('/3/outputPath')
+assert summaries[child]['job']['id'] == first['id']
+assert summaries[child]['job']['state'] == 'SENDING'
+assert 'must not be returned' not in response.get_data(as_text=True)
+
+history = client.get('/api/admin/print/order-history/' + parent)
+assert history.status_code == 200, history.get_json()
+assert [v['version'] for v in history.get_json()['versions']] == [3, 2]
+assert all(v['production_url'].endswith(f"/{v['version']}/outputPath")
+           for v in history.get_json()['versions'])
+assert history.get_json()['attempts'][0]['id'] == str(source)
+assert 'must not be returned' not in history.get_data(as_text=True)
+with psycopg.connect(DSN) as db:
+    assert db.execute('select count(*) from public.print_jobs where order_id=%s', (child,)).fetchone() == (1,)
+print('POSTGRES_ADMIN_PRINT_SUMMARIES_AND_HISTORY_OK')
+app.SUPABASE.pool.close()

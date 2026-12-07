@@ -1,4 +1,5 @@
 """Narrow PostgreSQL adapter for the application's existing table and RPC call sites."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -46,6 +47,45 @@ class PostgresData:
     def run(self, query, args):
         with self.pool.connection() as c:
             return [row[0] for row in c.execute(query,args).fetchall()]
+
+    def order_design_version_metadata(self, order_ids):
+        """Read only the fields needed on print cards and in print history."""
+        return self.run(
+            """
+            SELECT to_jsonb(metadata) FROM (
+                SELECT order_id, version, created_at, content_hash,
+                    document->>'mode' AS mode,
+                    document->>'outputSha' AS pixel_sha,
+                    document#>>'{revisionPrint,mode}' AS layered_mode,
+                    document#>>'{revisionPrint,outputSha}' AS layered_sha
+                FROM public.order_design_versions
+                WHERE order_id = ANY(%s::text[])
+                ORDER BY order_id, version DESC
+            ) AS metadata
+            """,
+            (list(order_ids),),
+        )
+
+    @contextmanager
+    def print_order_transaction(self, order_id):
+        """Use the same per-order lock as print callbacks and send claims."""
+        with self.pool.connection() as connection, connection.transaction():
+            connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended('benfuwan:print-order:' || %s, 0))",
+                (order_id,),
+            )
+            yield _PrintOrderTransaction(connection)
+
+class _PrintOrderTransaction:
+    """Run only print-job queries on the already locked connection."""
+    def __init__(self, connection):
+        self.connection = connection
+
+    def print_jobs(self):
+        return Query(self, "print_jobs")
+
+    def run(self, query, args):
+        return [row[0] for row in self.connection.execute(query, args).fetchall()]
 
 @dataclass
 class Rpc:
