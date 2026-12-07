@@ -63,4 +63,5 @@ jobs:
           python -c "import os, psycopg; c=psycopg.connect(os.environ['TEST_POSTGRES_DSN'], autocommit=True); c.execute(\"ALTER ROLE service_role LOGIN PASSWORD 'adapter-ci-only'\"); c.close()"
           python test_postgres_website.py
           python test_postgres_remake_adapter.py
+          TEST_PRINT_APP_DSN="$DATABASE_URL" python .github/tests/test_print_retry_postgres.py
           python test_cutover_guard.py
