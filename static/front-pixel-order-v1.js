@@ -9,27 +9,37 @@
   const order=decodeURIComponent(location.pathname.split('/').pop()),root='/api/admin/order-design/'+encodeURIComponent(order)+'/pixel';
   let work,busy=false,dirty=false,generation=0,checkpointQueued=false,durableGeneration=-1;
   let productClip=null,printGuideReady=false;
-  let checkpointWrite=Promise.resolve(), recoveryReady=false, recoveryUnavailable=false;
+  let checkpointWrite=Promise.resolve(), recoveryReady=false, recoveryUnavailable=false, checkpointScene=null;
   const localImages=new Map();
+  const recoveryBytes=new WeakMap();
+  let lastRemoved=null,backgroundState=null;
   const props=()=>CUSTOM_PROPS.concat(['pixelErase','pixelExtractionMask','pixelExtractionBounds','pixelExtractionMaskKey','pixelBackdrop']);
   const emit=(name,details={})=>window.dispatchEvent(new CustomEvent('pixel-editor-diagnostic',{detail:{name,...details}}));
   const reportRecovery=()=>{
     const el=document.getElementById('pixel-recovery');
     if(el)el.textContent=recoveryUnavailable?'本機草稿暫存失敗，請先儲存修改再離開。':dirty?(durableGeneration===generation?'已暫存至此裝置。重新載入後可繼續編輯。':'正在暫存本機草稿…'):'';
   };
-  function checkpoint(){
-    if(!recoveryReady||!dirty||checkpointQueued)return;
+  function checkpoint(scene=null){
+    if(!recoveryReady||!dirty)return;
+    checkpointScene=scene;
+    if(checkpointQueued)return;
     checkpointQueued=true;reportRecovery();
     queueMicrotask(()=>{
       checkpointQueued=false;
+      const scene=checkpointScene;checkpointScene=null;
       if(!dirty||restoringHistory||!canvas)return;
-      const objects=canvas.getObjects().map(o=>o.toObject(props()));
-      const serialized=JSON.stringify(objects);
-      const assets=[...localImages].filter(([url])=>serialized.includes(url))
-        .map(([url,asset])=>[url,asset.bytes]);
-      const captured=generation,record={hash:work.hash,objects,assets};
+      const objects=scene?JSON.parse(scene).objects:canvas.getObjects().map(o=>o.toObject(props()));
+      const serialized=scene||JSON.stringify(objects);
+      const assets=[...localImages].filter(([url])=>serialized.includes(url));
+      const captured=generation,hash=work.hash;
       checkpointWrite=checkpointWrite.catch(()=>{}).then(async()=>{
-        await BenfuwanPixelRecovery.write(order,record);
+        // WebKit can reject Blob values in IndexedDB. Convert off the
+        // interaction path and reuse the bytes across undo checkpoints.
+        const stored=await Promise.all(assets.map(async([url,blob])=>{
+          if(!recoveryBytes.has(blob))recoveryBytes.set(blob,blob.arrayBuffer());
+          return [url,await recoveryBytes.get(blob)];
+        }));
+        await BenfuwanPixelRecovery.write(order,{hash,objects,assets:stored});
         durableGeneration=captured;recoveryUnavailable=false;reportRecovery();
       }).catch(error=>{
         recoveryUnavailable=true;reportRecovery();
@@ -48,10 +58,10 @@
     if(!draft||draft.hash!==design.hash)return false;
     const urls=new Map();
     for(const [src,stored] of draft.assets){
-      const bytes=stored instanceof Blob?await stored.arrayBuffer():stored;
-      const blob=new Blob([bytes],{type:'image/png'});
+      const blob=stored instanceof Blob?stored:new Blob([stored],{type:'image/png'});
       const url=URL.createObjectURL(blob);
-      urls.set(src,url);localImages.set(url,{blob,bytes});
+      urls.set(src,url);localImages.set(url,blob);
+      if(stored instanceof ArrayBuffer)recoveryBytes.set(blob,Promise.resolve(stored));
     }
     const objects=await enliven(reviveSources(draft.objects,urls));
     canvas.getObjects().slice().forEach(obj=>canvas.remove(obj));
@@ -78,12 +88,10 @@
       if(!response.ok)throw Error('商品預覽無法載入');
       const {guide,notice:reason}=await response.json();
       if(!guide){notice.textContent=reason;validation.textContent='缺少可驗證的歷史刀圖，禁止送印。';return;}
-      const mask=new Image();
-      mask.src=guide.mask;
-      await mask.decode();
-      const preview=new Image();
-      preview.src=guide.preview;
-      await preview.decode();
+      const [mask,preview]=await Promise.all([
+        BenfuwanPrintMask.loadImage(guide.mask,'刀圖無法載入'),
+        BenfuwanPrintMask.loadImage(guide.preview,'商品預覽無法載入')
+      ]);
       const [left,top,width,height]=guide.crop;
       let geometry={width:canvas.width/width,height:canvas.height/height};
       if(guide.geometry){
@@ -124,7 +132,15 @@
     const masks=canvas.getObjects().filter(obj=>obj.pixelExtractionMask&&obj.type==='image');
     const backdrop=canvas.getObjects().find(obj=>obj.pixelBackdrop)?.pixelBackdrop;
     const w=canvas.getWidth(),h=canvas.getHeight();
+    const key=JSON.stringify([w,h,printGuideReady,backdrop,masks.map(obj=>[
+      obj.getSrc(),obj.left,obj.top,obj.width,obj.height,obj.scaleX,obj.scaleY
+    ])]);
+    if(backgroundState?.key===key){
+      if(canvas.backgroundImage!==backgroundState.image)canvas.setBackgroundImage(backgroundState.image);
+      return;
+    }
     if(!masks.length&&!backdrop){
+      backgroundState={key,image:originalBackground};
       canvas.setBackgroundImage(originalBackground,()=>canvas.requestRenderAll());
       return;
     }
@@ -162,6 +178,7 @@
       context.globalCompositeOperation='destination-over';context.drawImage(backdropBitmap,0,0,w,h);
     }
     context.globalCompositeOperation='source-over';
+    backgroundState={key,image:previewBackground};
     canvas.setBackgroundImage(previewBackground,()=>canvas.requestRenderAll());
   }
   function applyBackground(color,opacity){
@@ -184,7 +201,7 @@
     }
     const blob=new Blob(parts,{type:'image/png'});
     const url=URL.createObjectURL(blob);
-    try{return {image:await fabricImage(url),url,blob,bytes:await blob.arrayBuffer()};}
+    try{return {image:await fabricImage(url),url,blob};}
     catch(error){URL.revokeObjectURL(url);throw error;}
   }
   async function extractAt(point,rectangle=null,polygon=null){
@@ -197,19 +214,21 @@
       const bounds=result.bounds,factor=work.design.factor;
       if(canvas.getObjects().some(o=>o.pixelExtractionBounds&&JSON.stringify(o.pixelExtractionBounds)===JSON.stringify(bounds)))
         throw Error('這個圖案已經提取過，請直接移動既有圖層');
-      loaded.push(await extractionImage(result.cutout));
-      const picture=loaded[0].image;
       const key=result.eraseHash+':'+bounds.join(',');
       const existing=canvas.getObjects().find(o=>o.pixelExtractionMaskKey===key);
-      if(!existing)loaded.push(await extractionImage(result.erase));
-      for(const {url,blob,bytes} of loaded)localImages.set(url,{blob,bytes});
+      const assets=await Promise.allSettled([extractionImage(result.cutout),...(existing?[]:[extractionImage(result.erase)])]);
+      for(const asset of assets)if(asset.status==='fulfilled')loaded.push(asset.value);
+      const failure=assets.find(asset=>asset.status==='rejected');
+      if(failure)throw failure.reason;
+      for(const {url,blob} of loaded)localImages.set(url,blob);
+      const picture=loaded[0].image;
       const mask=existing||loaded[1].image;
       const placement={left:bounds[0]/factor,top:bounds[1]/factor,scaleX:1/factor,scaleY:1/factor};
       mask.set({...placement,pixelErase:true,pixelExtractionMask:true,pixelExtractionMaskKey:key,visible:false,selectable:false,evented:false,objectCaching:false});
       picture.set({...placement,pixelExtractionBounds:bounds,objectCaching:false});
       if(!existing)canvas.add(mask);
       canvas.add(picture);canvas.setActiveObject(picture);
-      rebuildBackground();canvas.requestRenderAll();mark();recordHistory();
+      canvas.requestRenderAll();recordHistory();
       status('已提取 '+result.pixels+' 個像素：現在可以移動、縮放、旋轉或刪除圖層。原始 V1 不變。');
     }catch(error){status(error.message);}
     finally{
@@ -217,7 +236,7 @@
       busy=false;pruneImages();
     }
   }
-  function mark(){dirty=true;generation++;checkpoint();}
+  function mark(scene){dirty=true;generation++;checkpoint(typeof scene==='string'?scene:null);}
   async function rasterObject(o,form,uploads){
     const value=o.toObject(props());
     if(o.type==='image' && !/^data:image\/png;base64,/.test(value.src)){
@@ -230,7 +249,7 @@
         let name=uploads.get(value.src);
         if(!name){
           name='layer-'+uploads.size;
-          let blob=localImages.get(value.src)?.blob;
+          let blob=localImages.get(value.src);
           if(!blob){
             const el=o.getElement(),bitmap=document.createElement('canvas');
             bitmap.width=el.naturalWidth||el.width;bitmap.height=el.naturalHeight||el.height;
@@ -338,6 +357,45 @@
     try{await BenfuwanRevisionReview.open({orderId:order,work:reviewed,prefix:'pixel',valid:()=>!dirty&&work.hash===reviewed.hash&&layers()===stamp});}
     catch(e){status(e.message);}
   }
+  async function restorePixelHistory(json, previousIndex){
+    const editor=canvas;
+    const expected=JSON.parse(json).objects;
+    const previous=editor.getObjects().slice();
+    const available=new Map();
+    for(const layer of new Set([...previous,...(lastRemoved?[lastRemoved]:[])])){
+      const key=JSON.stringify(layer.toDatalessObject(CUSTOM_PROPS));
+      const matches=available.get(key)||[];
+      matches.push(layer);available.set(key,matches);
+    }
+    restoringHistory=true;
+    try{
+      const missing=[],indices=[];
+      const layers=expected.map((serialized,index)=>{
+        const match=available.get(JSON.stringify(serialized))?.shift();
+        if(!match){missing.push(serialized);indices.push(index);}
+        return match;
+      });
+      if(missing.length)(await enliven(missing)).forEach((layer,index)=>{layers[indices[index]]=layer;});
+      if(canvas!==editor)return;
+      const renderOnAdd=editor.renderOnAddRemove;
+      editor.renderOnAddRemove=false;
+      try{
+        editor.discardActiveObject();
+        const retained=new Set(layers);
+        lastRemoved=previous.find(layer=>!retained.has(layer)&&layer.pixelExtractionBounds)||null;
+        for(const layer of previous)if(!retained.has(layer))editor.remove(layer);
+        layers.forEach((layer,index)=>{
+          if(!previous.includes(layer))editor.insertAt(layer,index);
+          else if(editor.item(index)!==layer)editor.moveTo(layer,index);
+        });
+        rehydrateCanvas();
+      }finally{editor.renderOnAddRemove=renderOnAdd;}
+      editor.requestRenderAll();renderLayerList();
+    }catch(error){
+      historyIndex=previousIndex;status(error.message);
+    }finally{restoringHistory=false;}
+  }
+
   async function boot(){
     showPage('page-editor');
     const finish=document.querySelector('#page-editor .done');finish.disabled=true;
@@ -378,11 +436,20 @@
       canvas.setDimensions({width:d.size[0]/d.factor,height:d.size[1]/d.factor});canvas.backgroundColor='transparent';canvas.clipPath=null;
       baseClip=new fabric.Rect({left:0,top:0,width:d.size[0]/d.factor,height:d.size[1]/d.factor,absolutePositioned:true});
       // BackgroundImage is outside the selectable object list and all layer controls.
-      await new Promise((ok,no)=>fabric.Image.fromURL(d.previewPath||d.basePath,im=>{if(!im)return no(Error('V1 預覽圖載入失敗'));originalPreview=im.getElement();im.set({scaleX:canvas.getWidth()/im.width,scaleY:canvas.getHeight()/im.height,selectable:false,evented:false});originalBackground=im;im.objectCaching=false;canvas.setBackgroundImage(im,ok);},{crossOrigin:'anonymous'}));
-      (await enliven(d.objects)).forEach(o=>canvas.add(o));
+      if(!d.profile)document.getElementById('pixel-print-status').textContent='正在核對此草稿的刀圖及歷史列印定位。';
+      void loadProductGuide(d.guidePath);
+      const [baseImage,layers]=await Promise.all([fabricImage(d.previewPath||d.basePath),enliven(d.objects)]);
+      originalPreview=baseImage.getElement();
+      baseImage.set({scaleX:canvas.getWidth()/baseImage.width,scaleY:canvas.getHeight()/baseImage.height,
+        selectable:false,evented:false,objectCaching:false});
+      originalBackground=baseImage;
+      const renderOnAdd=canvas.renderOnAddRemove;
+      canvas.renderOnAddRemove=false;
+      layers.forEach(o=>canvas.add(o));
       let recovered=false;
       try{recovered=await restoreDraft(work);}
       catch(e){recoveryUnavailable=true;reportRecovery();emit('checkpoint-error',{cause:e.name});}
+      canvas.renderOnAddRemove=renderOnAdd;
       for(const name of ['applyTemplate','applyTemplateById'])if(typeof window[name]==='function')window[name]=()=>toast('像素修補不套用模板');
       window.setCanvasBackground=color=>{applyBackground(color,color==='transparent'?0:ctx.backgroundOpacity||1);openBackgroundSheet();};
       window.changeBackgroundOpacity=value=>{
@@ -414,7 +481,7 @@
         finally{
           canvas.backgroundImage=background;
           canvas.clipPath=clip;
-          if(recoveryReady&&historyStack[historyIndex]!==previous)mark();
+          if(recoveryReady&&historyStack[historyIndex]!==previous)mark(historyStack[historyIndex]);
           pruneImages();
         }
       };
@@ -425,13 +492,17 @@
       if(recovered)durableGeneration=generation;
       if(recovered||recoveryUnavailable)reportRecovery();
       for(const name of ['undoCanvas','redoCanvas']){
-        const original=window[name];
         window[name]=function(){
-          if(!busy&&!restoringHistory){
-            clearTimeout(historyTimer);
-            recordHistory();
-            return original.apply(this,arguments);
+          if(busy||restoringHistory)return;
+          clearTimeout(historyTimer);
+          recordHistory();
+          const previous=historyIndex;
+          const next=previous+(name==='undoCanvas'?-1:1);
+          if(next<0||next>=historyStack.length){
+            toast(next<0?'已經是最前一步':'沒有可重做的步驟');return;
           }
+          historyIndex=next;
+          void restorePixelHistory(historyStack[next],previous);
         };
       }
       const layerChanged=event=>{
@@ -441,7 +512,10 @@
         if(event.target?.pixelExtractionMask)rebuildBackground();
       };
       canvas.on('object:added',layerChanged);
-      canvas.on('object:removed',layerChanged);
+      canvas.on('object:removed',event=>{
+        if(!restoringHistory&&event.target?.pixelExtractionBounds)lastRemoved=event.target;
+        layerChanged(event);
+      });
       canvas.on('object:modified',mark);
       canvas.on('mouse:down',event=>{
         if(busy||event.target)return;
@@ -458,7 +532,6 @@
         if(!selecting)return;
         selecting=false;updateSelectionMode();void extractAt(point);
       });
-      rebuildBackground();
       canvas.on('after:render',({ctx})=>{
         canvas.backgroundColor='transparent';
         if(!contour?.length||ctx?.canvas!==canvas.lowerCanvasEl)return;
@@ -467,14 +540,13 @@
         for(const [x,y] of contour)ctx.fillRect(x-2,y-2,4,4);ctx.restore();
       });
       window.BenfuwanEditorAccess?.fitCanvas?.();canvas.renderAll();status('正在編輯 V'+work.version+(recovered?' · 已復原此裝置的未儲存草稿。':''));
-      if(!d.profile)document.getElementById('pixel-print-status').textContent='正在核對此草稿的刀圖及歷史列印定位。';
-      void loadProductGuide(d.guidePath);
+
     }catch(e){navigate('page-editor');status(e.message);document.getElementById('pixel-save').disabled=true;}
   }
   window.addEventListener('pagehide',event=>{
     if(event.persisted)return;
     for(const [url] of localImages)URL.revokeObjectURL(url);
-    localImages.clear();
+    localImages.clear();lastRemoved=backgroundState=null;
     if(canvas){
       canvas.backgroundImage=null;
       canvas.dispose();

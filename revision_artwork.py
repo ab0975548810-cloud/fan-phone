@@ -6,7 +6,7 @@ from design_sources import read
 from order_designs import asset_paths, check_restore, persist_asset, protect_layers
 
 
-def render_revision(app, order_id, document):
+def render_revision(app, order_id, document, *, include_mockup=False):
     """Adapt validated archived private assets without weakening the order renderer."""
     import editable_stickers
     check_restore(document)
@@ -35,8 +35,9 @@ def render_revision(app, order_id, document):
         from multilayer_templates import seal
         seal(app, candidate, order_id)
     profile = {'width_mm': candidate['production']['printW'], 'height_mm': candidate['production']['printH']}
-    _, raw, _ = editable_stickers.render(app, {'id': order_id, 'design_json': candidate}, profile, resources.__getitem__)
-    return raw
+    result = editable_stickers.render(app, {'id': order_id, 'design_json': candidate}, profile,
+                                      resources.__getitem__, include_mockup=include_mockup)
+    return (result[1], result[3]) if include_mockup else result[1]
 
 
 def prepare(app, order_id, original, candidate):
@@ -44,9 +45,10 @@ def prepare(app, order_id, original, candidate):
     from pixel_order_designs import historical_profile, png, sha
     unavailable = {'mode': 'layered-v1', 'profile': None}
     try:
-        output = render_revision(app, order_id, candidate)
+        output, mockup = render_revision(app, order_id, candidate, include_mockup=True)
         output_image = png(output, dpi=True)
         preview_path = persist_asset(app, order_id, output)
+        mockup_path = persist_asset(app, order_id, mockup)
         unavailable.update(previewPath=preview_path, previewSha=sha(output), previewSize=list(output_image.size))
         jobs = app.print_center.store.jobs_for_order(order_id)
         is_remake = order_id.startswith('MK-') and bool((app.commerce.store.order(order_id) or {}).get('remake_source_id'))
@@ -68,7 +70,7 @@ def prepare(app, order_id, original, candidate):
             raise ValueError('修改版與歷史生產圖尺寸不符')
         return {'mode': 'layered-v1', 'profile': profile, 'dpi': 720,
                 'basePath': persist_asset(app, order_id, actual), 'baseSha': sha(actual),
-                'outputPath': preview_path, 'outputSha': sha(output),
+                'outputPath': preview_path, 'outputSha': sha(output), 'mockupPath': mockup_path,
                 'size': list(base_image.size), 'proof': {'historicalV1Exact': True, 'frozenGeometry': True}}
     except Exception as exc:
         # Proof availability must not discard an already validated staff draft.

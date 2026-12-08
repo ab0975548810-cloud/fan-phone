@@ -60,7 +60,7 @@
     }
     syncAdjust();
   }
-  function updateObject(key,value,preview=false){
+  function updateObject(key,value,preview=false,gesture=false){
     const c=current(),o=c?.getActiveObject();if(!mayAdjust(c,o,fields[key][2])||(['width','height'].includes(key)&&!stretchable(o))){syncAdjust();return false;}
     const [min,max]=limits(key,c,o);
     if(typeof value==='string'&&!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value.trim())||!Number.isFinite(Number(value))||Number(value)<min-1e-7||Number(value)>max+1e-7){
@@ -72,8 +72,8 @@
     else if(key==='angle')o.rotate(value);
     else if(key==='opacity')o.set('opacity',value/100);
     else {center[key]=value;o.setPositionByOrigin(center,'center','center');}
-    if(key!=='opacity')c.fire(['scale','width','height'].includes(key)?'object:scaling':key==='angle'?'object:rotating':'object:moving',{target:o,axis:key==='width'?'x':key==='height'?'y':null});
-    window.BenfuwanEditableSticker?.syncAll(c);o.setCoords();c.requestRenderAll();syncAdjust();
+    if(key!=='opacity')c.fire(['scale','width','height'].includes(key)?'object:scaling':key==='angle'?'object:rotating':'object:moving',{target:o,axis:key==='width'?'x':key==='height'?'y':null,gesture});
+    if(!gesture){window.BenfuwanEditableSticker?.syncAll(c);o.setCoords();c.requestRenderAll();syncAdjust();}
     if(!preview)finishAdjustment();return true;
   }
   function syncAdjust(){
@@ -159,6 +159,7 @@
   function styles(){
     if(by('bf-editor-lock-css'))return;
     const s=document.createElement('style');s.id='bf-editor-lock-css';s.textContent=`
+      #page-editor,#page-editor .sheet-body{touch-action:manipulation}
       #bf-object-lock{flex:0 0 auto!important;min-width:54px!important;color:#bb4771!important}
       #bf-object-lock[aria-pressed="true"]{background:#ffe8f0!important;color:#bf285d!important}
       #bf-front-slot-actions{position:absolute;top:10px;right:9px;z-index:65;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px;max-width:75%}
@@ -275,34 +276,101 @@
     activeSlotGuide=o;input.click();return true;
   }
   function bindGestures(c){
-    const el=c.upperCanvasEl;let state=null,blocked=false;
+    const el=c.upperCanvasEl;let state=null,blocked=false,lastTouch=null,moveFrame=0,pendingPair=null;
+    // Fabric 5 installs document touchend/touchmove for its single-finger drag
+    // but does not listen for touchcancel. Catch it even outside the canvas.
+    const events=new AbortController();
+    const capture={capture:true,passive:false,signal:events.signal};
+    const dispose=c.dispose;
+    c.dispose=function(){
+      events.abort();
+      if(moveFrame)cancelAnimationFrame(moveFrame);
+      return dispose.apply(this,arguments);
+    };
     const stop=e=>{e.preventDefault();e.stopImmediatePropagation();};
     // A terminated segment commits its last preview once; remaining fingers must
     // lift before Fabric may begin another drag. Selection changes never resume it.
-    const finish=()=>{state=null;c._currentTransform=null;finishAdjustment();};
+    const finish=()=>{
+      if(moveFrame)cancelAnimationFrame(moveFrame);
+      moveFrame=0;
+      const pair=pendingPair;pendingPair=null;
+      if(pair&&state&&c===current()&&c.getActiveObject()===state.o&&!restoringHistory)applyGesture(pair);
+      state=null;c._currentTransform=null;finishAdjustment();
+    };
     for(const event of ['selection:created','selection:updated','selection:cleared'])c.on(event,()=>{if(state)finish();});
     c.on('object:removed',e=>{if(state?.o===e.target)finish();});
-    const pair=e=>{const [a,b]=e.touches;return {distance:Math.hypot(b.clientX-a.clientX,b.clientY-a.clientY),angle:Math.atan2(b.clientY-a.clientY,b.clientX-a.clientX)*180/Math.PI};};
+    const ownTouches=e=>Array.from(e.touches).filter(touch=>touch.target===el);
+    const pair=([a,b])=>{return {distance:Math.hypot(b.clientX-a.clientX,b.clientY-a.clientY),angle:Math.atan2(b.clientY-a.clientY,b.clientX-a.clientX)*180/Math.PI};};
     el.addEventListener('touchstart',e=>{
-      if(blocked){stop(e);if(e.touches.length!==2)finish();return;}
-      if(e.touches.length!==2)return;stop(e);blocked=true;finishAdjustment();
-      const o=c.getActiveObject();if(!o)return;
+      const touches=ownTouches(e);
+      lastTouch=touches.find(touch=>touch.identifier===c.mainTouchId)||touches[0]||lastTouch;
+      if(blocked){stop(e);if(touches.length!==2)finish();return;}
+      if(touches.length<2)return;
+      stop(e);blocked=true;finishAdjustment();
+      const o=c.getActiveObject();
       // Finish the single-finger segment before taking over Fabric's transform.
+      if(c._currentTransform?.actionPerformed)c._finalizeCurrentTransform(e);
       c._currentTransform=null;
+      if(!o||touches.length!==2)return;
       if(!mayAdjust(c,o,'canScale')&&!mayAdjust(c,o,'canRotate'))return;
-      const start=pair(e);if(start.distance<1)return;
+      const start=pair(touches);if(start.distance<1)return;
       beginAdjustment(c,o);state={o,distance:start.distance,gestureStartAngle:start.angle,objectStartAngle:o.angle||0,scale:values(o).scale};
-    },{capture:true,passive:false});
+    },capture);
     el.addEventListener('touchmove',e=>{
       if(!blocked)return;stop(e);if(!state)return;
-      if(e.touches.length!==2||c!==current()||c.getActiveObject()!==state.o||restoringHistory){finish();return;}
-      const now=pair(e),o=state.o;
-      if(mayAdjust(c,o,'canScale')){const [min,max]=limits('scale',c,o);updateObject('scale',Math.max(min,Math.min(max,state.scale*now.distance/Math.max(1,state.distance))),true);}
-      const rotationDelta=normalAngle(now.angle-state.gestureStartAngle);
-      if(mayAdjust(c,o,'canRotate'))updateObject('angle',normalAngle(state.objectStartAngle+rotationDelta),true);
-    },{capture:true,passive:false});
-    const end=e=>{if(!blocked)return;stop(e);if(e.type==='touchcancel'||e.touches.length<2)finish();if(!e.touches.length){blocked=false;if(c.mainTouchId!=null)c._onTouchEnd(e);}};
-    el.addEventListener('touchend',end,{capture:true,passive:false});el.addEventListener('touchcancel',end,{capture:true,passive:false});
+      const touches=ownTouches(e);
+      if(touches.length!==2||c!==current()||c.getActiveObject()!==state.o||restoringHistory){finish();return;}
+      pendingPair=pair(touches);
+      if(!moveFrame)moveFrame=requestAnimationFrame(()=>{
+        moveFrame=0;
+        const latest=pendingPair;pendingPair=null;
+        if(latest&&state&&c===current()&&c.getActiveObject()===state.o&&!restoringHistory)applyGesture(latest);
+      });
+    },capture);
+    function applyGesture(now){
+      const o=state.o;
+      let changed=false;
+      if(mayAdjust(c,o,'canScale')){
+        const [min,max]=limits('scale',c,o);
+        const scale=Math.max(min,Math.min(max,state.scale*now.distance/state.distance));
+        if(Math.abs(scale-Math.abs(o.scaleX)/o.bfScaleBaseX*100)>1e-7)changed=updateObject('scale',scale,true,true);
+      }
+      const angle=normalAngle(state.objectStartAngle+normalAngle(now.angle-state.gestureStartAngle));
+      if(mayAdjust(c,o,'canRotate')&&Math.abs(normalAngle(angle-(o.angle||0)))>1e-7)
+        changed=updateObject('angle',angle,true,true)||changed;
+      if(changed){o.setCoords();c.requestRenderAll();}
+    }
+    function release(touch){
+      blocked=false;
+      if(c.mainTouchId==null)return;
+      // Fabric waits for the global touch list to empty. A finger on the
+      // toolbar must never keep the canvas drag bound to the old touch ID.
+      const e=new Event('touchend',{cancelable:true});
+      Object.defineProperties(e,{
+        target:{value:el},touches:{value:[]},changedTouches:{value:[touch||lastTouch]}
+      });
+      c._onTouchEnd(e);
+    }
+    function end(e){
+      if(!blocked&&c.mainTouchId==null)return;
+      const ended=Array.from(e.changedTouches).filter(touch=>touch.target===el);
+      const owned=ownTouches(e);
+      if(!ended.length&&!blocked)return;
+      if(blocked&&(e.type==='touchcancel'||owned.length<2))finish();
+      if(blocked&&owned.length){if(ended.length)stop(e);return;}
+      if(ended.length)stop(e);
+      if(!owned.length||!blocked&&e.type==='touchcancel')release(ended.find(touch=>touch.identifier===c.mainTouchId));
+    }
+    function interrupt(){
+      if(!blocked&&c.mainTouchId==null)return;
+      if(blocked)finish();
+      release(lastTouch);
+    }
+    document.addEventListener('touchend',end,capture);
+    document.addEventListener('touchcancel',end,capture);
+    window.addEventListener('blur',interrupt,{signal:events.signal});
+    window.addEventListener('pagehide',interrupt,{signal:events.signal});
+    document.addEventListener('visibilitychange',()=>{if(document.hidden)interrupt();},{signal:events.signal});
   }
   function bind(c){
     if(!c||bound.has(c))return;
@@ -319,7 +387,13 @@
       const value=values(o).scale,[min,max]=limits('scale',c,o),factor=Math.max(min,Math.min(max,value))/value;
       if(Math.abs(factor-1)>1e-10){const center=o.getCenterPoint();o.set({scaleX:o.scaleX*factor,scaleY:o.scaleY*factor});o.setPositionByOrigin(center,'center','center');window.BenfuwanEditableSticker?.syncAll(c);o.setCoords();}
     });
-    for(const e of ['object:moving','object:scaling','object:rotating'])c.on(e,syncAdjust);
+    let syncing=false;
+    for(const e of ['object:moving','object:scaling','object:rotating'])c.on(e,event=>{
+      if(!event.transform && !event.gesture){syncAdjust();return;}
+      if(syncing||!by('sheet-adjust')?.classList.contains('show'))return;
+      syncing=true;
+      requestAnimationFrame(()=>{syncing=false;if(c===current())syncAdjust();});
+    });
     queueMicrotask(slots);
   }
   const oldInit=window.initCanvas;

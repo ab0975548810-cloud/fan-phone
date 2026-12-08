@@ -82,6 +82,29 @@ def guide_assets(mask_raw, preview_raw, source, art_alpha=None):
                      (right - left) / mask.width, (bottom - top) / mask.height]}
 
 
+def render_pixel_mockup(raw, product, max_edge=1200):
+    from pixel_extraction import preview as thumbnail
+    if not product or product['productType'] == 'camera_film':
+        # The storefront's legacy film card uses the print-derived thumbnail.
+        return thumbnail(raw, max_edge)
+    mask, preview, crop = product_images(product['mask'], product['preview'])
+    frame = mask.getchannel('A')
+    frame.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+    scale_x, scale_y = frame.width / mask.width, frame.height / mask.height
+    left, top, right, bottom = crop
+    left, right = round(left * scale_x), round(right * scale_x)
+    top, bottom = round(top * scale_y), round(bottom * scale_y)
+    with Image.open(io.BytesIO(raw)) as output:
+        design = output.resize((max(1, right - left), max(1, bottom - top)), Image.Resampling.LANCZOS)
+    mockup = Image.new('RGBA', frame.size, '#f8f8f8')
+    mockup.alpha_composite(design, (left, top))
+    mockup.putalpha(frame)
+    mockup.alpha_composite(preview.resize(frame.size, Image.Resampling.LANCZOS))
+    buffer = io.BytesIO()
+    mockup.save(buffer, 'PNG', compress_level=3)
+    return buffer.getvalue()
+
+
 def catalog_archives(app, order, older):
     """Same-SKU snapshots on each side of the original order date."""
     created = order.get('created_at_unix')

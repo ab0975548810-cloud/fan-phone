@@ -59,8 +59,13 @@ def run():
                     assert 'revision-browser-'+product in notice.inner_text()
                     assert [path for path,_ in fx.fx.fixture.fake.calls]==['/api/Device/receiveTask']
                 page.locator('#view-orders.active').wait_for()
-                card=page.locator('.bf-order-card').first
+                page.locator(f'[data-order-history="{newer}"]').wait_for()
+                assert not page.get_by_text('最近送印的修改訂單',exact=True).count()
+                assert not page.locator(f'[data-order-history="{order}"]').count()
+                page.locator('[data-range="all"]').click()
+                card=page.locator('.bf-order-card').filter(has_text=order)
                 card.get_by_role('link',name='最新生產圖 V2').wait_for()
+                assert newer in page.locator('.bf-order-card').first.locator('.bf-order-id').inner_text()
                 assert order in card.locator('.bf-order-id').inner_text()
                 assert '最近修改' in card.inner_text() and '最近傳送' in card.inner_text()
                 assert 'revision-browser-'+product in card.inner_text()
@@ -78,13 +83,13 @@ def run():
                 if width==390:
                     page.locator('#admin-menu-toggle').click()
                 page.locator('.nav button[data-view="orders"]').click()
-                card.get_by_role('link',name='最新生產圖 V2').wait_for()
-                assert order in card.locator('.bf-order-id').inner_text()
+                page.locator(f'[data-order-history="{newer}"]').wait_for()
+                assert not card.count()
                 page.locator('[data-range="all"]').click()
                 card.get_by_role('link',name='最新生產圖 V2').wait_for()
                 assert page.locator(f'[data-order-history="{order}"]').count()==1
                 page.locator('#bf-order-search').fill(newer)
-                wait(page,f"document.querySelector('.bf-order-card .bf-order-id')?.textContent.includes('{newer}')")
+                wait(page,f"document.querySelectorAll('.bf-order-card').length===1 && document.querySelector('.bf-order-card .bf-order-id')?.textContent.includes('{newer}')")
                 assert page.locator('.bf-order-card').count()==1
                 rows=app.order_designs.rows(order)
                 assert len(rows)==2 and rows[0]==original_version
@@ -109,6 +114,41 @@ def run():
                 assert [path for path,_ in fx.fx.fixture.fake.calls]==['/api/Device/receiveTask']
                 assert not errors,errors
                 c.close();print('LAYERED_V2_FINISH_REPRINT_OK',browser.browser_type.name,product,width,flush=True)
+                remake_context=context();page=remake_context.new_page()
+                page.goto(editor)
+                wait(page,"document.querySelector('#order-design-status')?.textContent.includes('正在編輯 V2')",60000)
+                page.evaluate("()=>{const layer=canvas.getObjects()[0];layer.set('left',layer.left+7);canvas.fire('object:modified',{target:layer});}")
+                with mock.patch.dict(os.environ,{'ORDER_REMAKE_ENABLED':'true','ORDER_PIXEL_REPRINT_ENABLED':'true'}):
+                    fx.fx.fixture.fake.responses['/api/Device/receiveTask']={'code':0,'data':{'taskid':'mk-browser-'+product,'status':0}}
+                    with page.expect_response(lambda response:response.url.endswith('/revision/finish'),timeout=180000) as sent:
+                        page.locator('#page-editor .done').dblclick()
+                    assert sent.value.ok,sent.value.json()
+                    page.wait_for_url(base+'/admin')
+                    children=[row for row in app.commerce.store.local_orders() if row.get('remake_source_id')==order]
+                    assert len(children)==1,children
+                    child=children[0]['id']
+                    card=page.locator('.bf-order-card').filter(has_text=child)
+                    card.get_by_text('重製訂單',exact=True).wait_for()
+                    assert order in card.inner_text()
+                    assert card.locator('img').get_attribute('src').endswith(f'/order_file/{child}/preview')
+                    assert card.locator('img').evaluate('async image=>{await image.decode();return image.naturalWidth>0}')
+                    assert not page.get_by_text('最近送印的修改訂單',exact=True).count()
+                    evidence=os.environ.get('REMAKE_EVIDENCE_DIR')
+                    if evidence:
+                        Path(evidence).mkdir(parents=True,exist_ok=True)
+                        page.screenshot(path=str(Path(evidence)/f'mk-list-{browser.browser_type.name}-{product}.png'))
+                    preview=page.request.get(base+f'/api/admin/order_file/{child}/preview')
+                    print_file=page.request.get(base+f'/api/admin/order_file/{child}/print')
+                    assert preview.ok and print_file.ok and preview.body()!=print_file.body()
+                    with Image.open(io.BytesIO(print_file.body())) as im:
+                        assert abs(im.info['dpi'][0]-720)<.1
+                    page.goto(base+'/admin/order-design/'+child)
+                    wait(page,"document.querySelector('#order-design-status')?.textContent.includes('正在編輯 V1')",60000)
+                    assert page.evaluate('canvas.getObjects()[0].left')==original_version['document']['objects'][0]['left']+12
+                assert app.commerce.store.order(order)==original and app.commerce.read()==finance
+                assert [path for path,_ in fx.fx.fixture.fake.calls]==['/api/Device/receiveTask']*2
+                remake_context.close()
+                print('MK_FRESH_PREVIEW_UNIFIED_LIST_REOPEN_OK',browser.browser_type.name,product,width,flush=True)
             finally:server.shutdown();server.server_close();fx.doCleanups()
         browser.close()
 

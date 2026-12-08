@@ -107,6 +107,7 @@ def adjust_panel_test(browser, base, poll):
         page.evaluate("() => {window.adjustTouch=(type,points)=>{const el=canvas.upperCanvasEl;const touches=points.map((p,i)=>({identifier:i+1,target:el,clientX:p[0],clientY:p[1]}));const event=new Event(type,{bubbles:true,cancelable:true});Object.assign(event,{touches,targetTouches:touches,changedTouches:touches});el.dispatchEvent(event);};}")
         before=state()
         page.evaluate("() => {adjustTouch('touchstart',[[100,180],[180,180]]);adjustTouch('touchmove',[[100,180],[180,220]]);adjustTouch('touchmove',[[100,180],[190,230]]);}")
+        page.evaluate('() => new Promise(resolve=>requestAnimationFrame(resolve))')
         live=state();assert live['index']==before['index'] and live['sx']>before['sx'] and live['angle']!=before['angle']
         page.evaluate("adjustTouch('touchend',[])")
         after=state();assert after['index']==before['index']+1 and abs(after['sx']/after['sy']-before['sx']/before['sy'])<1e-8
@@ -115,6 +116,79 @@ def adjust_panel_test(browser, base, poll):
         restored=state();assert abs(restored['sx']-before['sx'])<.001 and restored['base']==before['base'],(restored,before)
         page.evaluate('redoCanvas()');poll(page,'() => !restoringHistory')
         page.evaluate("() => {canvas.setActiveObject(canvas.getObjects().find(o=>o.role==='sticker'));syncSelection()}")
+        # iPad-sized Safari cancellation can happen without a matching touchend.
+        # The next drag must start with a new identifier and release normally.
+        page.set_viewport_size({'width':820,'height':1180})
+        touch = page.evaluate("""() => {
+          const el=canvas.upperCanvasEl, r=el.getBoundingClientRect();
+          const p=canvas.getActiveObject().getCenterPoint();
+          const x=r.left+p.x*r.width/canvas.width,y=r.top+p.y*r.height/canvas.height;
+          function send(type,id,dx,ended=false){
+            const t={identifier:id,target:el,clientX:x+dx,clientY:y,pageX:x+dx,pageY:y};
+            const e=new Event(type,{bubbles:true,cancelable:true});
+            Object.assign(e,{touches:ended?[]:[t],changedTouches:[t],targetTouches:ended?[]:[t]});
+            el.dispatchEvent(e);
+          }
+          send('touchstart',71,0);
+          if(canvas.mainTouchId!==71)return {wrongStart:canvas.mainTouchId};
+          send('touchcancel',71,0,true);
+          const afterCancel=canvas.mainTouchId;
+          send('touchstart',72,0);send('touchmove',72,12);send('touchend',72,12,true);
+          return {afterCancel,end:canvas.mainTouchId,editor:getComputedStyle(document.getElementById('page-editor')).touchAction,
+            canvas:getComputedStyle(el).touchAction,outside:getComputedStyle(document.getElementById('page-home')).touchAction};
+        }""")
+        assert touch==dict(afterCancel=None,end=None,editor='manipulation',canvas='none',outside='auto'),touch
+        # Repeat mixed input streams on a tablet. A toolbar finger may remain
+        # down while the editor's drag or pinch is cancelled.
+        stress=page.evaluate(r'''async (seconds) => {
+          const el=canvas.upperCanvasEl, toolbar=document.querySelector('#page-editor .toolbar');
+          const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
+          const deadline=performance.now()+1000*seconds;
+          const initial=canvas.getActiveObject();
+          const scales=[initial.scaleX,initial.scaleY,initial.angle];
+          let cycles=0;
+          do{
+            const r=el.getBoundingClientRect(),o=canvas.getActiveObject();
+            const p=o.getCenterPoint(),x=r.left+p.x*r.width/canvas.width,y=r.top+p.y*r.height/canvas.height;
+            const touch=(id,dx,dy,target=el)=>({identifier:id,target,clientX:x+dx,clientY:y+dy,pageX:x+dx,pageY:y+dy});
+            function send(type,touches,changed,target=el){
+              const e=new Event(type,{bubbles:true,cancelable:true});
+              Object.assign(e,{touches,changedTouches:changed,targetTouches:touches.filter(t=>t.target===target)});
+              target.dispatchEvent(e);
+            }
+            const id=100+cycles*4,first=touch(id,0,0),second=touch(id+1,42,0);
+            const outside=touch(id+2,3,15,toolbar),fresh=touch(id+3,0,0);
+            send('touchstart',[first],[first]);
+            if(canvas.mainTouchId!==id)throw Error('first touch did not start: '+cycles);
+            send('touchstart',[first,second],[second]);
+            for(let i=1;i<=3;i++){
+              const changed=touch(id+1,42+i,i*2);
+              send('touchmove',[first,changed],[changed]);await frame();
+            }
+            if(cycles%3===0)window.dispatchEvent(new Event('blur'));
+            else{
+              send(cycles%3===1?'touchcancel':'touchend',[second,outside],[first]);
+              send('touchend',[outside],[second]);
+            }
+            if(canvas.mainTouchId!=null||canvas._currentTransform)throw Error('interrupted touch leaked: '+cycles);
+            canvas.setActiveObject(o);
+            send('touchstart',[outside,fresh],[fresh]);
+            if(canvas.mainTouchId!==id+3)throw Error('second drag did not start: '+cycles);
+            send('touchend',[outside],[fresh]);
+            if(canvas.mainTouchId!=null)throw Error('toolbar finger held drag: '+cycles);
+            send('touchend',[],[outside],toolbar);
+            o.set({left:p.x,top:p.y,originX:'center',originY:'center',scaleX:scales[0],scaleY:scales[1],angle:scales[2]});
+            o.setCoords();canvas.requestRenderAll();await frame();
+            cycles++;
+          }while(cycles<24||performance.now()<deadline);
+          return cycles;
+        }''',
+            int(os.environ.get('FAN_IPAD_STRESS_SECONDS','0')))
+        assert stress>=24
+        print('IPAD_GESTURE_INTERRUPT_OK',browser.browser_type.name,product,stress,flush=True)
+        viewport=page.locator('meta[name=viewport]').get_attribute('content')
+        assert 'user-scalable=no' not in viewport and 'maximum-scale=1' not in viewport,viewport
+        page.set_viewport_size({'width':390,'height':844})
         # Text uses the same uniform percentage without reflowing its box/font.
         page.evaluate("() => {window.__selectedPhoto=canvas.getActiveObject();const o=new fabric.Textbox('FAN',{width:70,fontSize:18,fontFamily:'jf-openhuninn',role:'text',left:50,top:50});canvas.add(o);canvas.setActiveObject(o);recordHistory();openAdjustSheet()}")
         text_before=page.evaluate("() => {const o=canvas.getActiveObject();return [o.width,o.height,o.fontSize,o.scaleX/o.scaleY]}")

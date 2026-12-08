@@ -409,7 +409,7 @@ def _worker(payload):
             if payload.get('maskOnly'):
                 result=page.evaluate('p=>BenfuwanPrintMask.renderProductionMask(p.mask,p.width,p.height)',payload)
             else:
-                result=page.evaluate('p=>BenfuwanEditableSticker.render(p.design,p.mask,p.width,p.height)',payload)
+                result=page.evaluate('p=>BenfuwanEditableSticker.render(p.design,p.mask,p.width,p.height,p.preview,p.productType)',payload)
             print(json.dumps(result),flush=True)
         finally:browser.close()
 
@@ -431,7 +431,7 @@ def render_print_mask(raw, size):
         _RENDER_SLOT.release()
 
 
-def render(app, order, profile, read):
+def render(app, order, profile, read, *, include_mockup=False):
     with _render_stage(app, order, 'contract', 'PRODUCTION_DESIGN_INVALID', '設計結構無法安全重建'):
         design=validate(copy.deepcopy(order.get('design_json')))
         if design.get('layer_contract_version')=='multilayer-v1':
@@ -469,6 +469,8 @@ def render(app, order, profile, read):
         for item in nodes(design):
             if item['type']=='image':item['src']=resource(item['src'])
         mask=resource(contract['maskPath'])
+        context=design.get('editorContext') or {}
+        preview=resource(context.get('previewPath') or contract['maskPath']) if include_mockup else None
     with _render_stage(app, order, 'geometry', 'PRODUCTION_GEOMETRY_INVALID', '生產尺寸無效'):
         width=int(math.floor(float(profile['width_mm'])*720/25.4+.5));height=int(math.floor(float(profile['height_mm'])*720/25.4+.5))
         if contract.get('filmFrame'):
@@ -480,7 +482,7 @@ def render(app, order, profile, read):
     try:
         with _render_stage(app, order, 'worker', 'PRODUCTION_RENDERER_FAILED', '生產 renderer 執行中斷，尚未送印', retryable=True):
             try:
-                result=subprocess.run([sys.executable,str(Path(__file__)),'--worker'],input=json.dumps({'design':design,'resources':resources,'mask':mask,'width':width,'height':height}),text=True,encoding='utf-8',capture_output=True,timeout=90,check=True)
+                result=subprocess.run([sys.executable,str(Path(__file__)),'--worker'],input=json.dumps({'design':design,'resources':resources,'mask':mask,'width':width,'height':height,'preview':preview,'productType':context.get('productType')}),text=True,encoding='utf-8',capture_output=True,timeout=90,check=True)
             except subprocess.TimeoutExpired as exc:
                 raise ProductionRenderError('PRODUCTION_RENDERER_TIMEOUT', 'worker', '生產 renderer 超過時間限制，尚未送印', retryable=True) from exc
             except subprocess.CalledProcessError as exc:raise _worker_failure(exc) from exc
@@ -499,6 +501,11 @@ def render(app, order, profile, read):
         except ValueError as exc:
             if str(exc)=='生產圖保存衝突':raise ProductionRenderError('PRODUCTION_STORAGE_CONFLICT', 'storage', str(exc)) from exc
             raise
+    if include_mockup:
+        mockup=base64.b64decode(output['mockup'].split(',',1)[1],validate=True)
+        if max(image_bytes(mockup))>1200:
+            raise ValueError('商品預覽尺寸無效')
+        return path,raw,layouts,mockup
     return path,raw,layouts
 
 

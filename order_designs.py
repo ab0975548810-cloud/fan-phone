@@ -69,6 +69,25 @@ class Revisions:
             self._ensure_local(db)
             return [dict(zip(('order_id','version','document','actor','request_id','content_hash','created_at'), (r[0],r[1],json.loads(r[2]),*r[3:]))) for r in db.execute('SELECT * FROM order_design_versions WHERE order_id=? ORDER BY version', (order_id,))]
 
+    def version(self, order_id, version=None):
+        if self.app.USE_SUPABASE:
+            query = self.app.SUPABASE.table('order_design_versions').select('*').eq('order_id', order_id)
+            query = query.order('version', desc=True) if version is None else query.eq('version', version)
+            rows = query.limit(1).execute().data or []
+            return rows[0] if rows else None
+        with self.app.commerce.store.connection() as db:
+            self._ensure_local(db)
+            if version is None:
+                row = db.execute('SELECT * FROM order_design_versions WHERE order_id=? ORDER BY version DESC LIMIT 1',
+                                 (order_id,)).fetchone()
+            else:
+                row = db.execute('SELECT * FROM order_design_versions WHERE order_id=? AND version=?',
+                                 (order_id,version)).fetchone()
+            if row:
+                fields = ('order_id','version','document','actor','request_id','content_hash','created_at')
+                return dict(zip(fields, (row[0],row[1],json.loads(row[2]),*row[3:])))
+            return None
+
     def version_metadata(self, order_ids):
         """Read list and history fields without loading full editor documents."""
         if not order_ids:
@@ -284,8 +303,8 @@ def install(app):
             order=app.commerce.store.order(order_id)
             if not order:
                 return app.no_cache_json({'status':'error','msg':'訂單不存在'},404)
-            versions=store.rows(order_id)
-            if versions and versions[-1]['document'].get('mode')=='pixel-v1':
+            latest=store.version(order_id)
+            if latest and latest['document'].get('mode')=='pixel-v1':
                 return redirect(request.path+'?pixel=1')
         response=app.send_from_directory(str(ROOT),'index.html')
         response.headers['Cache-Control']='no-store'
@@ -370,8 +389,6 @@ def install(app):
             store.append(order_id,0,design,actor(),'original')
             rows=store.rows(order_id)
         latest=rows[-1];check_restore(latest['document'])
-        # Verify all referenced objects exist before any editor canvas is opened.
-        for path in asset_paths(latest['document']):image_bytes(read(app,path))
         work=signer.dumps({'order':order_id,'version':latest['version'],'actor':actor(),'id':uuid.uuid4().hex})
         return app.no_cache_json({'status':'success','orderId':order_id,'version':latest['version'],'hash':latest['content_hash'],'work':work,
             'design':materialize(order_id,latest['version'],latest['document']),
@@ -408,8 +425,8 @@ def install(app):
     @app.app.route('/api/admin/order-design/<order_id>/assets/<int:version>/<asset>')
     @admin
     def asset_file(order_id,version,asset):
-        row=next((r for r in store.rows(order_id) if r['version']==version and not r['document'].get('legacyOriginal')),None)
-        path=next((p for p in asset_paths(row['document']) if hashlib.sha256(p.encode()).hexdigest()==asset),None) if row else None
+        row=store.version(order_id,version)
+        path=next((p for p in asset_paths(row['document']) if hashlib.sha256(p.encode()).hexdigest()==asset),None) if row and not row['document'].get('legacyOriginal') and row['document'].get('mode')!='pixel-v1' else None
         if not path:return app.no_cache_json({'status':'error','msg':'素材不存在'},404)
         raw=read(app,path);image_bytes(raw)
         from PIL import Image

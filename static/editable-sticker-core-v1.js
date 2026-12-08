@@ -200,7 +200,7 @@
     const coverage=await fontManifest();
     return {...data,orderDesignVersion:1,render_contract_version:VERSION,fontHashes:Object.fromEntries(Object.entries(coverage).map(([key,value])=>[key,value.sha256])),logicalCanvas:{width:c.width,height:c.height},production:{printW:context.printW,printH:context.printH,...(context.filmFrame?{filmFrame:context.filmFrame}:{})},modelId:context.modelId,styleId:context.styleId};
   }
-  async function render(data,maskSrc,width,height){
+  async function render(data,maskSrc,width,height,previewSrc,productType){
     const c=new fabric.StaticCanvas(null,{width:data.logicalCanvas.width,height:data.logicalCanvas.height,enableRetinaScaling:false});
     try{
       const texts=[];const scan=o=>{if(['text','textbox','i-text'].includes(o.type))texts.push(o);(o.objects||[]).forEach(scan);};data.objects.forEach(scan);
@@ -212,7 +212,29 @@
       const frame=data.production?.filmFrame;
       const output=frame?BenfuwanPrintMask.renderPhysicalFilm(c,image,width,height,frame)
         :BenfuwanPrintMask.renderPrint(c,BenfuwanPrintMask.normalizeMaskImage(image),width,height);
-      return {png:output.toDataURL('image/png'),layouts:c.getObjects().filter(o=>['text','textbox','i-text'].includes(o.type)).map(o=>({id:o.editableStickerInstanceId||o.role,fontSize:o.fontSize,left:o.left,top:o.top,lines:o._textLines.map(a=>a.join(''))}))};
+      try{
+        const png=output.toDataURL('image/png');
+        let preview;
+        if(previewSrc){
+          const masks=BenfuwanPrintMask;
+          if(frame){
+            const scale=1200/Math.max(frame.width,frame.height);
+            const guide=await masks.loadImage(previewSrc,'商品預覽無法載入');
+            preview=masks.renderPhysicalFilm(c,guide,Math.round(frame.width*scale),Math.round(frame.height*scale),frame,true);
+          }else if(productType==='camera_film'){
+            const scale=Math.min(1,1200/Math.max(width,height));
+            preview=document.createElement('canvas');
+            preview.width=Math.max(1,Math.round(width*scale));preview.height=Math.max(1,Math.round(height*scale));
+            const g=preview.getContext('2d');g.imageSmoothingQuality='high';
+            g.drawImage(output,0,0,preview.width,preview.height);
+          }else{
+            const overlay=await masks.loadImage(previewSrc,'商品預覽無法載入');
+            preview=masks.renderProductPreview(c,image,overlay);
+          }
+        }
+        try{return {png,mockup:preview?.toDataURL('image/png'),layouts:c.getObjects().filter(o=>['text','textbox','i-text'].includes(o.type)).map(o=>({id:o.editableStickerInstanceId||o.role,fontSize:o.fontSize,left:o.left,top:o.top,lines:o._textLines.map(a=>a.join(''))}))};}
+        finally{if(preview)preview.width=preview.height=1;}
+      }finally{output.width=output.height=1;}
     }finally{c.dispose();}
   }
   window.BenfuwanEditableSticker={VERSION,PROPS,FONTS,LEGACY,ordinaryFont,textFonts,area,font,fit,sync,syncAll,bind,add,duplicate,update,pair,isMember,rehydrate,serialize,render};

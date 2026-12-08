@@ -219,6 +219,12 @@ class PixelTests(unittest.TestCase):
             private=f'/api/admin/order_file/{child}/print'
             self.assertEqual(app.app.test_client().get(private).status_code,401)
             self.assertEqual(sha(self.client.get(private).data),saved['design']['outputSha'])
+            thumb = f'/api/admin/order_file/{child}/preview'
+            self.assertEqual(app.app.test_client().get(thumb).status_code,401)
+            self.assertNotEqual(order['mockup_path'], order['print_path'])
+            self.assertEqual(self.client.get(thumb).data, Path(app.SAVE_DIR,order['mockup_path']).read_bytes())
+            with Image.open(io.BytesIO(self.client.get(thumb).data)) as preview:
+                self.assertEqual(preview.size, (74,146))
             self.url=f'/api/admin/order-design/{child}/pixel'
             next_saved=self.save(self.open())
             self.fx.fake.responses[receive]={'code':0,'data':{'taskid':'remake-c','status':0}}
@@ -234,6 +240,14 @@ class PixelTests(unittest.TestCase):
         self.assertEqual(app.commerce.store.order(self.order),self.original)
         self.assertEqual(app.commerce.read(),self.finance)
         self.assertEqual(app.print_center.store.job(self.source['id']),self.source)
+        for status, expected in ((1,'列印中'),(2,'已完成'),(1,'已完成')):
+            self.assertEqual(self.fx.callback('remake-b',status,str(expected)).status_code,200)
+            self.assertEqual(app.commerce.store.order(child)['status'],expected)
+        filtered=self.client.get('/api/admin/get_orders',query_string={'status':'已完成'}).json['data']
+        self.assertIn(child,{row['order_id'] for row in filtered})
+        self.assertEqual(app.commerce.store.order(self.order),self.original)
+        for field in ('skus','order_finance','ledger'):
+            self.assertEqual(app.commerce.read().get(field),self.finance.get(field))
 
     def test_remake_vendor_timeout_keeps_child_and_only_reconciles(self):
         receive='/api/Device/receiveTask'

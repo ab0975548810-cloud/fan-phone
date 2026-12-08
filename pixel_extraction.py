@@ -3,7 +3,7 @@
 This creates derived layers, not recovered original design layers. It does not
 authorize an expanded printable region or alter the original artwork.
 """
-from collections import deque
+from functools import lru_cache
 import io
 import math
 from PIL import Image, ImageDraw, ImageChops
@@ -46,50 +46,48 @@ def select_component(raw, x, y, factor=1):
         if best is None:
             raise ValueError('這裡是透明背景，請點選貓咪或其他圖案本身')
         seed = best[1]
-    # Four-neighbor connected component. Never use RGB colors (antialiased
-    # edges differ), and never flood across alpha=0 transparent gaps.
+    # Scan horizontal runs and visit only their vertical neighbors. This
+    # preserves four-connectivity and every alpha edge without queueing pixels.
     marked = bytearray(width * height)
-    marked[seed] = 1
-    queue = deque([seed])
+    runs = []
     count = 0
-    left = width
-    right = top = 0
-    bottom = 0
-    while queue:
-        idx = queue.popleft()
-        count += 1
+    left, top, right, bottom = width, height, 0, 0
+
+    def visit(x, y):
+        nonlocal count, left, right, top, bottom
+        offset = y * width
+        lo = hi = x
+        while lo and alpha[offset + lo - 1] and not marked[offset + lo - 1]:
+            lo -= 1
+        while hi + 1 < width and alpha[offset + hi + 1] and not marked[offset + hi + 1]:
+            hi += 1
+        length = hi - lo + 1
+        count += length
         if count > MAX_CONNECTED_PIXELS:
             raise ValueError('素材連在一起或範圍過大，請改用手動圈選')
-        yy, xx = divmod(idx, width)
-        left = min(left, xx)
-        right = max(right, xx)
-        top = min(top, yy) if count > 1 else yy
-        bottom = max(bottom, yy)
-        if xx > 0:
-            ni = idx - 1
-            if not marked[ni] and alpha[ni]:
-                marked[ni] = 1
-                queue.append(ni)
-        if xx + 1 < width:
-            ni = idx + 1
-            if not marked[ni] and alpha[ni]:
-                marked[ni] = 1
-                queue.append(ni)
-        if yy > 0:
-            ni = idx - width
-            if not marked[ni] and alpha[ni]:
-                marked[ni] = 1
-                queue.append(ni)
-        if yy + 1 < height:
-            ni = idx + width
-            if not marked[ni] and alpha[ni]:
-                marked[ni] = 1
-                queue.append(ni)
+        marked[offset + lo:offset + hi + 1] = b'\xff' * length
+        left, right = min(left, lo), max(right, hi)
+        top, bottom = min(top, y), max(bottom, y)
+        runs.append((lo, hi, y))
+        return hi
+
+    sy, sx = divmod(seed, width)
+    visit(sx, sy)
+    while runs:
+        lo, hi, y = runs.pop()
+        for adjacent in (y - 1, y + 1):
+            if not 0 <= adjacent < height:
+                continue
+            offset = adjacent * width
+            x = lo
+            while x <= hi:
+                if alpha[offset + x] and not marked[offset + x]:
+                    x = visit(x, adjacent)
+                x += 1
     if count < 12:
         raise ValueError('選取範圍太小，請點選素材較明顯的位置')
     bounds = (left, top, right + 1, bottom + 1)
     coverage = Image.frombytes('L', (width, height), bytes(marked)).crop(bounds)
-    coverage = coverage.point(lambda v: 255 if v else 0)
     original_crop = image.crop(bounds)
     cutout = Image.composite(original_crop, Image.new('RGBA', original_crop.size), coverage)
     erase = Image.new('RGBA', original_crop.size, (255, 0, 255, 0))
@@ -174,6 +172,19 @@ def select_polygon(raw, points, factor=1):
 
 def preview(raw, max_edge=1200):
     """Small, transparent, browser-only preview; never used for production."""
+    # Keep only a small, bounded in-process cache. Private HTTP responses
+    # stay no-store and production never uses the preview bitmap.
+    if len(raw) <= 2 * 1024 * 1024:
+        return _cached_preview(raw, max_edge)
+    return _render_preview(raw, max_edge)
+
+
+@lru_cache(maxsize=3)
+def _cached_preview(raw, max_edge):
+    return _render_preview(raw, max_edge)
+
+
+def _render_preview(raw, max_edge):
     im = Image.open(io.BytesIO(raw))
     if im.format != 'PNG' or im.width * im.height > MAX_CANVAS_PIXELS:
         raise ValueError('原生產圖片格式或尺寸無效')

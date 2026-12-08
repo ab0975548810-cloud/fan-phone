@@ -6,7 +6,7 @@
 
   const STATUSES=['待處理','製作中','待列印','列印中','已完成','作廢'];
   const PRINT_REQUIRED=new Set(['待列印','列印中','已完成']);
-  let rows=[],pinnedOrder=null,returnedOrderId='';
+  let rows=[];
   let loading=false,hasMore=false,nextOffset=0,before=0,requestVersion=0,exactOrderId='',activeRequest=null;
   let dateMode='today';
   let exactDate='';
@@ -138,18 +138,17 @@
 
   function render(){
     ensureUi();const list=document.getElementById('bf-order-list');if(!list)return;
-    const ordinary=pinnedOrder?rows.filter(row=>row.order_id!==pinnedOrder.order_id):rows;
-    const data=pinnedOrder?[pinnedOrder,...ordinary]:ordinary;renderSummary(data);
+    const data=rows;renderSummary(data);
     const pager=document.getElementById('bf-order-page');if(pager){
       const label=pager.querySelector('[data-order-page-label]'),more=pager.querySelector('[data-order-more]');
       if(label)label.textContent=`目前顯示 ${data.length} 筆${hasMore?'・還有更多':''}`;
       if(more)more.hidden=!hasMore;
     }
     if(!data.length){list.innerHTML='<div class="bf-order-empty">這個條件目前沒有訂單</div>';return}
-    const pin=pinnedOrder?`<section class="bf-order-day"><div class="bf-order-day-head">最近送印的修改訂單</div><div class="bf-order-grid">${cardHtml(pinnedOrder)}</div></section>`:'';
-    const days=new Map();ordinary.forEach(r=>{const f=fmtParts(r.time);if(!days.has(f.key))days.set(f.key,{label:f.label,rows:[]});days.get(f.key).rows.push({...r,_fmt:f})});
-    list.innerHTML=pin+[...days.entries()].sort((a,b)=>b[0].localeCompare(a[0])).map(([key,g])=>{
-      const groups={上午:[],下午:[],晚上:[]};g.rows.sort((a,b)=>Number(b.time||0)-Number(a.time||0)).forEach(r=>groups[period(r._fmt.hour)].push(r));
+    const days=new Map();data.forEach(r=>{const f=fmtParts(r.time);if(!days.has(f.key))days.set(f.key,{label:f.label,rows:[]});days.get(f.key).rows.push({...r,_fmt:f})});
+    list.innerHTML=[...days.values()].map(g=>{
+      const groups={晚上:[],下午:[],上午:[]};
+      g.rows.forEach(r=>groups[period(r._fmt.hour)].push(r));
       const sections=Object.entries(groups).filter(([,arr])=>arr.length).map(([p,arr])=>`<div class="bf-order-period">${p}・${arr.length} 筆</div><div class="bf-order-grid">${arr.map(cardHtml).join('')}</div>`).join('');
       return `<section class="bf-order-day"><div class="bf-order-day-head"><span>${e(g.label)}</span><small>${g.rows.length} 筆</small></div>${sections}</section>`;
     }).join('');
@@ -209,7 +208,7 @@
     const printAction=`<button class="print-primary" data-order-action="print-resend" data-order-id="${e(o.order_id)}"${disabled}>${printBusy?'正在傳送…':'↻ 重新送任務'}</button>`;
     const printMessage=printMessages.get(o.order_id)||'';
     const printLabel=!summary?'列印狀態暫時無法確認，請前往列印中心查核':job?`最新送印狀態 · ${e(versionLabel(job))} · ${e(job.state_label||printState)} · 第 ${Number(job.attempt_no||1)} 次${job.vendor_taskid?` · 瑞印 ${e(job.vendor_taskid)}`:''}`:'尚未建立列印任務';
-    const previewUrl=production?.preview_url||o.mockup_url;
+    const previewUrl=remake?(o.mockup_url||production?.preview_url):(production?.preview_url||o.mockup_url);
     const preview=`<a href="${e(production?.production_url||previewUrl)}" target="_blank" rel="noopener"><img class="bf-order-thumb" loading="lazy" decoding="async" src="${e(previewUrl)}" alt="${production?`V${Number(production.version)} 生產圖`:'原訂單預覽'}" onerror="this.style.opacity=.15"></a>`;
     return `<article class="bf-order-card${isVoid?' void':''}">
       <div>${previewUrl?preview:'<div class="bf-order-thumb empty">無預覽</div>'}</div>
@@ -388,41 +387,21 @@
     try{await requestAction(orderId,action);await refreshOrders(true)}catch(err){alert(err.message||'訂單操作失敗')}
   };
 
-  async function loadRecentRevisionOrder(){
-    try{
-      const orderId=returnedOrderId||(await printApi('/api/admin/print/recent-revision-order')).order_id;
-      if(!orderId)return null;
-      const response=await printApi('/api/admin/get_orders?'+new URLSearchParams({order_id:orderId,limit:'1'}));
-      return response.data?.[0]||null;
-    }catch(err){
-      console.warn('[ORDERS] recent revision unavailable',err);
-      return null;
-    }
-  }
-
   async function runOrdersFetch(append,version){
     loading=true;ensureUi();const list=document.getElementById('bf-order-list');
-    const showRecent=!exactOrderId&&!query&&statusFilter==='全部'&&['today','all'].includes(dateMode);
     if(!append){
-      rows=[];pinnedOrder=null;nextOffset=0;before=Math.floor(Date.now()/1000);hasMore=false;
+      rows=[];nextOffset=0;before=Math.floor(Date.now()/1000);hasMore=false;
       if(list)list.innerHTML='<div class="bf-order-empty">重新整理中…</div>';
     }
-    const recent=!append&&showRecent?loadRecentRevisionOrder():null;
     try{
       const r=await fetch('/api/admin/get_orders?'+filters(),{cache:'no-store'});let j={};try{j=await r.json()}catch(e){}
       if(!r.ok||j.status!=='success')throw new Error(j.msg||('HTTP '+r.status));if(version!==requestVersion)return;
       const incoming=Array.isArray(j.data)?j.data:[];
       rows=append?rows.concat(incoming):incoming;before=Number(j.before)||before;nextOffset=Number(j.next_offset)||rows.length;hasMore=!!j.has_more;
       if(!append)printSummaries=new Map();
-      if(recent){
-        const order=await recent;
-        if(version!==requestVersion)return;
-        pinnedOrder=order;
-        returnedOrderId='';
-      }
       render();
       try{
-        const ids=[...new Set([...incoming.map(o=>String(o.order_id||'')),pinnedOrder?.order_id].filter(Boolean))];
+        const ids=[...new Set(incoming.map(o=>String(o.order_id||'')).filter(Boolean))];
         const pending=ids.filter(id=>!printSummaries.has(id));
         for(let start=0;start<pending.length;start+=200){
           const ids=pending.slice(start,start+200);
@@ -488,7 +467,6 @@
       notice.setAttribute('role','status');
       notice.textContent=`${sent.remake?'重製訂單 '+sent.orderId:'V'+sent.version} 傳送成功 · 瑞印任務編號 ${sent.task}`;
       manager.prepend(notice);
-      returnedOrderId=sent.orderId;
       if(!document.getElementById('view-orders')?.classList.contains('active')){
         document.querySelector('.nav button[data-view="orders"]')?.click();
       }

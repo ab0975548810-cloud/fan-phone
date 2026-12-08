@@ -257,7 +257,7 @@ def install(app, store, admin, actor, signer):
             if o.get('type')=='image':o['src']=asset_url(order_id,r['version'],sha(o['src'].encode()))
         for key in ('basePath','outputPath'):
             d[key]=asset_url(order_id,r['version'],key)
-        d['previewPath']=asset_url(order_id,r['version'],'preview')
+        d['previewPath']=asset_url(order_id,1,'preview')
         order=app.commerce.store.order(order_id) or {}
         d['modelName']=order.get('model_name')
         d['styleName']=order.get('style_name')
@@ -293,9 +293,8 @@ def install(app, store, admin, actor, signer):
         claim=signer.loads(data.get('work',''),max_age=8*3600)
         if not claim.get('pixel') or claim['order']!=order_id or claim['actor']!=actor():
             raise ValueError('編輯工作副本不符')
-        current=rows(order_id)
-        selected=row(current,claim['version'])
-        if current[-1]['version']!=claim['version'] or selected['content_hash']!=claim['hash']:
+        selected=store.version(order_id)
+        if not selected or selected['version']!=claim['version'] or selected['content_hash']!=claim['hash'] or selected['document'].get('mode')!='pixel-v1':
             raise ValueError('設計已有更新版本，請重新開啟；原稿未變更')
         original=selected['document']
         raw=read(app,original['basePath'])
@@ -311,24 +310,32 @@ def install(app, store, admin, actor, signer):
     @app.app.route(root+'/assets/<int:version>/<name>')
     @admin
     def asset(order_id,version,name):
-        versions=rows(order_id)
-        d=row(versions,version)['document']
+        current=store.version(order_id,version)
+        if not current or current['document'].get('mode')!='pixel-v1':
+            raise ValueError('找不到像素修補版本')
+        d=current['document']
         if name=='product-guide':
             from order_cutline import product_guide
             # Alignment belongs to the immutable base, even when a later
             # draft has lost send eligibility because its alpha expanded.
-            guide, notice=product_guide(app,order_id,versions[0]['document'])
+            original=current if version==1 else store.version(order_id,1)
+            guide, notice=product_guide(app,order_id,original['document'])
             return app.no_cache_json({'status':'success','guide':guide,'notice':notice})
         paths={sha(o['src'].encode()):o['src'] for o in nodes({'objects':d['objects']}) if o.get('type')=='image'}
         paths.update({k:d[k] for k in ('basePath','outputPath')})
-        if name=='preview':
-            raw=read(app,d['basePath'])
-            if sha(raw)!=d['baseSha']:raise ValueError('原生產圖片雜湊不符')
-            raw=lightweight_preview(raw)
+        if name not in paths and name != 'preview':
+            raise ValueError('素材不存在')
+        if name == 'preview':
+            raw = read(app, d['basePath'])
+            if sha(raw) != d['baseSha']:
+                raise ValueError('原生產圖片雜湊不符')
+            raw = lightweight_preview(raw)
         else:
-            if name not in paths:raise ValueError('素材不存在')
-            raw=read(app,paths[name])
-        response=send_file(io.BytesIO(raw),mimetype='image/png');response.headers['Cache-Control']='private, no-store';return response
+            raw = read(app, paths[name])
+        response = send_file(io.BytesIO(raw), mimetype='image/png')
+        response.headers['Cache-Control'] = 'private, no-store'
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        return response
 
     @app.app.route(root+'/save',methods=['POST'])
     @admin
@@ -383,8 +390,10 @@ def install(app, store, admin, actor, signer):
             proof['printMask']={'path':persist_asset(app,order_id,mask_png),'sha256':sha(mask_png),
                                 'sourceSha256':sha(product['mask'])}
             profile=product['historical']
+        from order_cutline import render_pixel_mockup
+        mockup = render_pixel_mockup(output, mask[2] if mask else None)
         d={**base,'objects':objects,'outputPath':persist_asset(app,order_id,output),'outputSha':sha(output),
-           'profile':profile,'proof':proof}
+           'mockupPath':persist_asset(app,order_id,mockup),'profile':profile,'proof':proof}
         result=store.append(order_id,claim['version'],d,actor(),claim['id'])
         if not result['ok']:return app.no_cache_json({'status':'error','msg':'其他店員已保存，請重新開啟；目前畫布仍保留'},409)
         return opened(order_id,row(rows(order_id),result['version']))

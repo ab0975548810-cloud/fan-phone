@@ -2,7 +2,7 @@
 <html lang="zh-TW">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover,user-scalable=no">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover">
 <title>本福丸訂製｜客製手機殼 DIY</title>
 <script src="/static/vendor/fabric-5.3.1.min.js"></script>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" media="print" onload="this.media='all'">
@@ -397,7 +397,7 @@ function initCanvas(){
 }
 function bindCanvasEvents(){
   canvas.on('selection:created',syncSelection);canvas.on('selection:updated',syncSelection);canvas.on('selection:cleared',()=>{$('object-bar').classList.remove('show')});
-  canvas.on('object:added',scheduleHistory);canvas.on('object:modified',()=>{scheduleHistory();renderLayerList()});canvas.on('object:removed',()=>{scheduleHistory();renderLayerList()});
+  canvas.on('object:added',scheduleHistory);canvas.on('object:modified',()=>{scheduleHistory();renderLayerList()});canvas.on('object:removed',()=>{scheduleHistory();if(!restoringHistory)renderLayerList()});
 }
 function syncSelection(){const o=canvas?.getActiveObject();if(!o){$('object-bar').classList.remove('show');return}$('object-bar').classList.add('show');$('replace-slot-btn').style.display=o.role==='slot-photo'?'block':'none';$('opacity-range').value=Math.round((o.opacity??1)*100);$('opacity-label').textContent=$('opacity-range').value+'%';$('angle-range').value=Math.round(o.angle||0);$('angle-label').textContent=Math.round(o.angle||0)+'°';renderLayerList()}
 function styleEditableObject(o){if(!o)return;o.set({cornerColor:'#ff6f9a',borderColor:'#ff6f9a',cornerStyle:'circle',transparentCorners:false,padding:2});o.setControlsVisibility?.({mt:false,mb:false,ml:false,mr:false})}
@@ -516,7 +516,7 @@ function centerActive(axis){const o=canvas?.getActiveObject();if(!o)return;const
 function cropActive(mode){const o=canvas?.getActiveObject();if(!o||o.type!=='image'){toast('裁切功能只適用照片');return}if(o.role==='slot-photo'){toast('模板照片已依照片框裁切，可直接拖曳調整位置');return}if(mode==='none'){o.clipPath=baseClip;canvas.renderAll();recordHistory();return}const ratio=mode==='1:1'?1:mode==='4:5'?4/5:9/16,ow=o.width||1,oh=o.height||1;let w=ow,h=oh;if(ow/oh>ratio)w=oh*ratio;else h=ow/ratio;o.clipPath=new fabric.Rect({width:w,height:h,originX:'center',originY:'center'});canvas.renderAll();recordHistory()}
 function flipActive(axis){const o=canvas?.getActiveObject();if(!o)return;if(axis==='x')o.set('flipX',!o.flipX);else o.set('flipY',!o.flipY);canvas.renderAll();recordHistory()}
 function duplicateActive(){const o=canvas?.getActiveObject();if(!o)return;o.clone(c=>{c.set({left:num(o.left,0)+18,top:num(o.top,0)+18});styleEditableObject(c);canvas.add(c);canvas.setActiveObject(c);canvas.renderAll();recordHistory();renderLayerList()},CUSTOM_PROPS)}
-function deleteActive(){const o=canvas?.getActiveObject();if(!o)return;canvas.remove(o);canvas.discardActiveObject();$('object-bar').classList.remove('show');canvas.renderAll();recordHistory();renderLayerList()}
+function deleteActive(){const o=canvas?.getActiveObject();if(!o)return;canvas.remove(o);canvas.discardActiveObject();$('object-bar').classList.remove('show');canvas.requestRenderAll();recordHistory()}
 function bringForward(){const o=canvas?.getActiveObject();if(!o)return;canvas.bringForward(o);canvas.renderAll();recordHistory();renderLayerList()}
 function sendBackward(){const o=canvas?.getActiveObject();if(!o)return;canvas.sendBackwards(o);canvas.renderAll();recordHistory();renderLayerList()}
 function moveToTop(){const o=canvas?.getActiveObject();if(!o)return;o.bringToFront();canvas.renderAll();recordHistory();renderLayerList()}
