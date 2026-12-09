@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import re
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
@@ -387,12 +388,18 @@ def install(app):
     @admin
     def open_work(order_id):
         if not re.fullmatch(r'[A-Za-z0-9-]{1,100}',order_id):raise ValueError('訂單識別無效')
+        start=time.monotonic()
         rows=store.rows(order_id)
+        looked_up=time.monotonic()
+        archive_ms=append_ms=0
+        first_open=not rows
         if not rows:
             order=app.commerce.store.order(order_id)
             if not order:return app.no_cache_json({'status':'error','msg':'訂單不存在'},404)
             try:
+                archive_start=time.monotonic()
                 design=archive(app,order)
+                archive_ms=round((time.monotonic()-archive_start)*1000)
             except ValueError:
                 # Prefer an exact existing PNG if historical recovery evidence
                 # was unavailable. Never replace a verified revision with it.
@@ -407,17 +414,23 @@ def install(app):
                         return app.no_cache_json({'status':'error','code':'PIXEL_SOURCE_AVAILABLE',
                             'msg':'使用原始生產圖開啟編輯器'},422)
                 raise
+            append_start=time.monotonic()
             store.append(order_id,0,design,actor(),'original')
             rows=store.rows(order_id)
+            append_ms=round((time.monotonic()-append_start)*1000)
         latest=rows[-1]
         if latest['document'].get('mode')=='pixel-v1':
             return app.no_cache_json({'status':'error','code':'PIXEL_SOURCE_AVAILABLE',
                 'msg':'使用原始生產圖開啟編輯器'},422)
         check_restore(latest['document'])
         work=signer.dumps({'order':order_id,'version':latest['version'],'actor':actor(),'id':uuid.uuid4().hex})
+        materialized=materialize(order_id,latest['version'],latest['document'])
+        total_ms=round((time.monotonic()-start)*1000)
+        if total_ms >= 500:
+            app.app.logger.warning('order_design_open_timing first=%d lookup_ms=%d archive_ms=%d append_ms=%d total_ms=%d',
+                first_open,round((looked_up-start)*1000),archive_ms,append_ms,total_ms)
         return app.no_cache_json({'status':'success','orderId':order_id,'version':latest['version'],'hash':latest['content_hash'],'work':work,
-            'design':materialize(order_id,latest['version'],latest['document']),
-            'versions':[{k:r[k] for k in ('version','actor','created_at','content_hash')} for r in rows]})
+            'design':materialized,'versions':[{k:r[k] for k in ('version','actor','created_at','content_hash')} for r in rows]})
 
     @app.app.route('/api/admin/order-design/<order_id>/saved-preview/<int:version>')
     @admin
