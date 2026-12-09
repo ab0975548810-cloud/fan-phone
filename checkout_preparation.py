@@ -14,6 +14,25 @@ from design_sources import cleanup_plan, identity, owner, release, schedule_clea
 
 TTL = 60 * 60
 _SLOTS = threading.BoundedSemaphore(2)
+_PNG_LIMIT = 10 * 1024 * 1024
+_METADATA_LIMIT = 6 * 1024 * 1024  # allow the legacy Unicode JSON manifest envelope
+
+
+def _read_part(name, limit):
+    parts = request.files.getlist(name)
+    if len(parts) != 1:
+        raise ValueError('購物車缺少必要檔案或檔案重複')
+    raw = parts[0].stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError('購物車檔案超過容量限制')
+    return raw
+
+
+def _read_png_part(name):
+    raw = _read_part(name, _PNG_LIMIT)
+    if not raw.startswith(b'\x89PNG\r\n\x1a\n'):
+        raise ValueError('圖片不是有效 PNG')
+    return raw
 
 
 def canonical_hash(value):
@@ -96,9 +115,18 @@ def install(app):
         from catalog_products import film_ready
         from security_perf import _limited
 
-        data = request.get_json(silent=True)
+        started = time.monotonic()
+        binary = request.mimetype == 'multipart/form-data'
+        try:
+            data = (json.loads(_read_part('metadata', _METADATA_LIMIT).decode('utf-8'))
+                    if binary else request.get_json(silent=True))
+        except ValueError:
+            data = None
         if not isinstance(data, dict):
-            return app.no_cache_json({'status':'error','msg':'購物車資料格式無效'}, 400)
+            return app.no_cache_json({
+                'status':'error','msg':'購物車資料格式無效',
+                **({'code':'INVALID_BINARY_PREPARATION'} if binary else {}),
+            }, 400)
         key = data.get('idempotency_key')
         if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,100}', key):
             return app.no_cache_json({'status':'error','msg':'缺少購物車識別'}, 400)
@@ -108,6 +136,7 @@ def install(app):
             return app.no_cache_json({'status':'error','msg':'購物車檔案準備過於頻繁，請稍後再試'}, 429)
         if not _SLOTS.acquire(blocking=False):
             return app.no_cache_json({'status':'error','code':'PREPARATION_BUSY','msg':'正在準備其他設計，請稍後再試'}, 503)
+        received = time.monotonic()
         design = data.get('design_json')
         try:
             shop = _shop(app)
@@ -116,21 +145,35 @@ def install(app):
             if not model or not style or not film_ready(model, style):
                 raise ValueError('手機型號或手機殼款式尚未設定或已停用')
             stamp = catalog_stamp(model, style)
-            print_raw = app.decode_png_data_url(data.get('print_file'))
-            preview_raw = app.decode_png_data_url(data.get('mockup_file'))
+            catalog_ready = time.monotonic()
+            if binary:
+                print_raw = _read_png_part('print_file')
+                if data.get('reuse_print_as_preview') is True:
+                    if request.files.getlist('mockup_file'):
+                        raise ValueError('預覽檔案格式無效')
+                    preview_raw = print_raw
+                else:
+                    preview_raw = _read_png_part('mockup_file')
+            else:
+                print_raw = app.decode_png_data_url(data.get('print_file'))
+                preview_raw = app.decode_png_data_url(data.get('mockup_file'))
             art = canonical_hash([identity(app, design), hashlib.sha256(print_raw).hexdigest(),
                                   hashlib.sha256(preview_raw).hexdigest()])
             # No shared final keys between preflights. A retry can reuse the
             # order request key and logical art fingerprint without overwrites.
             order_id = f"{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
+            decoded = time.monotonic()
             cleanup_plan(app, order_id)
+            intent_ready = time.monotonic()
             frozen = archive_design(app, design, order_id, model, style['id'], [])
             verify_production_png(print_raw, frozen)
+            archive_ready = time.monotonic()
             with ThreadPoolExecutor(max_workers=2) as pool:
                 writes = [pool.submit(app.upload_private_bytes, f'orders/{order_id}/{name}', raw)
                           for name, raw in (('print.png', print_raw), ('preview.png', preview_raw))]
                 for future in writes:
                     future.result()
+            images_ready = time.monotonic()
             expires = int(time.time()) + TTL
             ticket = signer(app).dumps(dict(owner=client, key=key, order=order_id, expires=expires,
                 model=model['id'], style=style['id'], catalog=stamp, artwork=art, design=frozen))
@@ -139,6 +182,17 @@ def install(app):
             # The private cleanup intent remains valid beyond ticket expiry.
             # Checkout has no storage deletion or archival work on its hot path.
             release(app, design)
+            finished = time.monotonic()
+            if finished - started >= 1:
+                ms = lambda start, end: round((end - start) * 1000)
+                app.app.logger.warning(
+                    'checkout_preparation_timing format=%s bytes=%d body_ms=%d catalog_ms=%d '
+                    'verify_input_ms=%d cleanup_intent_ms=%d archive_validate_ms=%d images_write_ms=%d finalize_ms=%d total_ms=%d',
+                    'multipart' if binary else 'json', request.content_length or 0,
+                    ms(started, received), ms(received, catalog_ready), ms(catalog_ready, decoded),
+                    ms(decoded, intent_ready), ms(intent_ready, archive_ready),
+                    ms(archive_ready, images_ready), ms(images_ready, finished), ms(started, finished),
+                )
             return app.no_cache_json({'status':'success','ticket':ticket,'expiresAt':expires})
         except ValueError as exc:
             return app.no_cache_json({'status':'error','msg':str(exc)}, 400)

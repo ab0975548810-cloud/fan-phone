@@ -112,6 +112,18 @@
   const revisionKey=item=>item.draftKey&&item.draftRevision?JSON.stringify([item.draftKey,item.draftRevision]):null;
   const fresh=stage=>stage?.expiresAt*1000>Date.now()+15000;
   function isLegacy(item){return Boolean(item?.orderKey&&!item.checkoutMode);}
+  function pngBlob(value){
+    const prefix='data:image/png;base64,';
+    if(typeof value!=='string'||!value.startsWith(prefix))throw Error('圖片資料格式錯誤');
+    const encoded=value.slice(prefix.length), parts=[];
+    if(encoded.length>4*Math.ceil(10*1024*1024/3))throw Error('圖片超過 10MB');
+    for(let i=0;i<encoded.length;i+=65536){
+      const bytes=atob(encoded.slice(i,i+65536)), part=new Uint8Array(bytes.length);
+      for(let j=0;j<bytes.length;j++)part[j]=bytes.charCodeAt(j);
+      parts.push(part);
+    }
+    return new Blob(parts,{type:'image/png'});
+  }
   function prepareCheckout(item){
     if(fresh(item.checkoutStage))return Promise.resolve(item.checkoutStage);
     const revision=revisionKey(item), cache=revision?drafts:prepared, id=revision||item;
@@ -129,12 +141,28 @@
       let design=item.designJson;
       if(design?.render_contract_version==='editable-text-v1')design=await BenfuwanDesignSources.prepare(design);
       try{
-        const body=JSON.stringify({idempotency_key:entry.key,model_id:item.modelId,style_id:item.styleId,
-          print_file:item.printBase64,mockup_file:item.mockupBase64||item.printBase64,design_json:compactDesign(design)});
-        if(body.length>36*1024*1024)throw Error('生產圖與預覽總容量過大，請減少圖片；原圖不會被壓縮');
-        const response=await fetch('/api/checkout-preparation',{method:'POST',cache:'no-store',
-          headers:{'Content-Type':'application/json'},body});
-        const result=await response.json();
+        const preview=item.mockupBase64||item.printBase64;
+        const samePreview=preview===item.printBase64;
+        const order={idempotency_key:entry.key,model_id:item.modelId,style_id:item.styleId,
+          design_json:compactDesign(design)};
+        const metadata=new Blob([JSON.stringify({...order,reuse_print_as_preview:samePreview})],{type:'application/json'});
+        const print=pngBlob(item.printBase64), mockup=samePreview?null:pngBlob(preview);
+        if(metadata.size+print.size+(mockup?.size||0)+65536>36*1024*1024)throw Error('生產圖與預覽總容量過大，請減少圖片；原圖不會被壓縮');
+        const body=new FormData();
+        body.append('metadata',metadata,'metadata.json');
+        body.append('print_file',print,'print.png');
+        if(mockup)body.append('mockup_file',mockup,'preview.png');
+        let response=await fetch('/api/checkout-preparation',{method:'POST',cache:'no-store',body});
+        let result=await response.json();
+        // A browser that already loaded this script can outlive a server rollback.
+        // Only retry when the older endpoint rejected the format before any writes.
+        if(response.status===400&&!result.code&&result.msg==='購物車資料格式無效'){
+          const legacy=JSON.stringify({...order,print_file:item.printBase64,mockup_file:preview});
+          if(legacy.length>36*1024*1024)throw Error('生產圖與預覽總容量過大，請減少圖片；原圖不會被壓縮');
+          response=await fetch('/api/checkout-preparation',{method:'POST',cache:'no-store',
+            headers:{'Content-Type':'application/json'},body:legacy});
+          result=await response.json();
+        }
         if(!response.ok||result.status!=='success')throw Error(result.msg||'購物車檔案無法準備，請重試');
         entry.expiresAt=result.expiresAt;
         const stage={key:entry.key,ticket:result.ticket,expiresAt:result.expiresAt};

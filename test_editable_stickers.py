@@ -3,6 +3,7 @@ import base64
 import copy
 import hashlib
 import io
+import json
 import unittest
 from unittest import mock
 from PIL import Image,ImageDraw
@@ -72,6 +73,59 @@ class EditableTests(unittest.TestCase):
             del request[k]
         request['prepared_checkout'] = response.json['ticket']
         return request
+
+    def binary_body(self, request, *, same=False):
+        metadata = {k: v for k, v in request.items() if k not in ('print_file', 'mockup_file')}
+        metadata['reuse_print_as_preview'] = same
+        fields = {'metadata': (io.BytesIO(json.dumps(metadata).encode()), 'metadata.json')}
+        for key in ('print_file',) if same else ('print_file', 'mockup_file'):
+            fields[key] = (io.BytesIO(base64.b64decode(request[key].split(',', 1)[1])), key + '.png')
+        return fields
+
+    def test_binary_checkout_preserves_png_and_creates_only_one_order(self):
+        before = app.commerce.read()
+        payload = self.body(self.upload(dict(self.draft, orderDesignVersion=1)))
+        payload['mockup_file'] = 'data:image/png;base64,' + base64.b64encode(image(128, 80)).decode()
+        with mock.patch.object(editable, 'public_image', return_value=mask()):
+            result = self.client.post('/api/checkout-preparation', data=self.binary_body(payload))
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertEqual(app.commerce.read(), before)
+        self.assertEqual(self.fixture.fake.calls, [])
+        req = {k: v for k, v in payload.items() if k not in ('print_file', 'mockup_file', 'design_json')}
+        req['prepared_checkout'] = result.json['ticket']
+        with mock.patch.object(app.print_center, 'wake_dispatcher'):
+            first = self.client.post('/api/create_order', json=req)
+            second = self.client.post('/api/create_order', json=req)
+        self.assertEqual(first.status_code, 200, first.json)
+        self.assertEqual(second.json, first.json)
+        order_id = first.json['order_id']
+        for target, key in [('print.png', 'print_file'), ('preview.png', 'mockup_file')]:
+            self.assertEqual(design_sources.read(app, f'orders_{order_id}_{target}'),
+                             base64.b64decode(payload[key].split(',', 1)[1]))
+        self.assertEqual(len(app.commerce.read()['order_finance']), len(before['order_finance']) + 1)
+        self.assertEqual(self.fixture.fake.calls, [])
+
+    def test_binary_checkout_optional_identical_preview_and_invalid_parts(self):
+        from checkout_preparation import signer
+        payload = self.body(self.upload(self.draft))
+        before = app.commerce.read()
+        bad = self.binary_body(payload, same=True)
+        bad['mockup_file'] = (io.BytesIO(base64.b64decode(PNG.split(',', 1)[1])), 'unexpected.png')
+        self.assertEqual(self.client.post('/api/checkout-preparation', data=bad).status_code, 400)
+        bad = self.binary_body(payload, same=True)
+        bad['print_file'] = (io.BytesIO(b'not PNG'), 'print.png')
+        self.assertEqual(self.client.post('/api/checkout-preparation', data=bad).status_code, 400)
+        bad = self.binary_body(payload, same=True)
+        bad['print_file'] = [(io.BytesIO(b'duplicate'), 'a.png'), (io.BytesIO(b'duplicate'), 'b.png')]
+        self.assertEqual(self.client.post('/api/checkout-preparation', data=bad).status_code, 400)
+        with mock.patch.object(editable, 'public_image', return_value=mask()):
+            ok = self.client.post('/api/checkout-preparation', data=self.binary_body(payload, same=True))
+        self.assertEqual(ok.status_code, 200, ok.json)
+        order = signer(app).loads(ok.json['ticket'])['order']
+        self.assertEqual(design_sources.read(app, f'orders_{order}_print.png'),
+                         design_sources.read(app, f'orders_{order}_preview.png'))
+        self.assertEqual(app.commerce.read(), before)
+        self.assertEqual(self.fixture.fake.calls, [])
 
     def test_prepared_checkout_retains_originals_and_commits_once_without_storage(self):
         draft = dict(self.draft, orderDesignVersion=1)
