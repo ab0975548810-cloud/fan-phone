@@ -79,7 +79,9 @@
   window.navBack=()=>{if(document.querySelector('#page-preview.active'))navigate('page-editor');else location.href='/admin';};
   window.addEventListener('beforeunload',event=>{if(ready&&dirty){event.preventDefault();event.returnValue='';}});
   async function api(path,body){
-    const r=await fetch(root+path,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-Order-Design':'1'},body:JSON.stringify(body||{})});
+    const early=path==='/open'?window.__bfOrderDesignQuick?.open:null;
+    const r=early?await early:await fetch(root+path,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-Order-Design':'1'},body:JSON.stringify(body||{})});
+    if(!r)throw Error('無法連線讀取訂單設計，請重新整理');
     const data=await r.json();
     if(!r.ok||data.status!=='success'){
       const error=Error(data.msg||'設計服務暫時無法使用');error.code=data.code;throw error;
@@ -181,7 +183,9 @@
       };
       document.getElementById('order-design-status').textContent=`正在編輯 V${work.version}${d.remakeNotice?' · '+d.remakeNotice:''}`;
       const previewSave=document.querySelector('.preview-buttons .primary');if(previewSave)previewSave.textContent='儲存修改（不送印）';
+      window.__bfOrderDesignQuick?.done();
     }catch(error){
+      window.__bfOrderDesignQuick?.done();
       if(error.code==='PIXEL_SOURCE_AVAILABLE'){
         location.replace(location.pathname+'?pixel=1');return;
       }

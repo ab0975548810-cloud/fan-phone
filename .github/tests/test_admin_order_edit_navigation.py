@@ -2,6 +2,7 @@
 import base64
 import copy
 import os
+import re
 import sys
 import threading
 from pathlib import Path
@@ -27,6 +28,19 @@ def run():
     order_id=fx.create_original();old_id=fx.fixture.order_id
     original=copy.deepcopy(app.commerce.store.order(order_id));old=copy.deepcopy(app.commerce.store.order(old_id))
     finance=copy.deepcopy(app.commerce.store.read())
+    # Hold the real authenticated design API until the click has navigated
+    # and rendered its original preview; a fast bundle cannot hide regressions.
+    release_open=threading.Event()
+    opened_count=[]
+    real_open=app.app.view_functions['open_work']
+    def gated_open(identity=None, **params):
+        target=identity or params['order_id']
+        if target==order_id:
+            opened_count.append(target)
+            if len(opened_count)==1 and not release_open.wait(25):
+                raise AssertionError('preview never became visible before design response')
+        return real_open(target)
+    app.app.view_functions['open_work']=gated_open
     server=make_server('127.0.0.1',0,app.app,threaded=True)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     base='http://127.0.0.1:'+str(server.server_port)
@@ -43,16 +57,21 @@ def run():
 
             def click_editor(identity):
                 page.goto(base+'/admin')
-                link=page.locator(f'a[href="/admin/order-design/{identity}"]')
+                link=page.locator(f'a[href="/admin/order-design/{identity}?quick=1"]')
                 link.wait_for();link.click()
-                try:page.wait_for_url(base+'/admin/order-design/'+identity,timeout=5000)
+                try:page.wait_for_url(re.compile(re.escape(base+'/admin/order-design/'+identity)+r'(?:\?quick=1)?(?:#[a-z-]+)?$'),timeout=5000)
                 except Exception:
                     print('EDIT_NAVIGATION_FAILURE',{'current':page.url,'popups':len(popups),'pages':len(context.pages)},flush=True)
                     raise
                 assert not popups and len(context.pages)==1,'Edit opened a second tab'
 
             click_editor(order_id)
+            wait(page,"document.querySelector('#bf-quick-editor img')?.naturalWidth>0",timeout=15000)
+            assert page.evaluate("!document.querySelector('#order-design-save') || document.querySelector('#order-design-save').disabled")
+            assert opened_count==[order_id]
+            release_open.set()
             wait(page,"document.querySelector('#order-design-save')?.disabled===false")
+            assert page.locator("#bf-quick-editor").count()==0
             assert page.evaluate("canvas.getObjects().length") == 4
             assert set(page.evaluate('canvas.getObjects().map(o=>o.role)'))=={'photo','sticker','editable-sticker-bg','editable-sticker-text'}
             before=page.evaluate("canvas.getObjects().find(o=>o.role==='photo').left")
@@ -84,7 +103,7 @@ def run():
             anonymous.close();context.close();browser.close()
             print('ADMIN_ORDER_EDIT_SAME_TAB_AUTH_RELOAD_V2_LEGACY_OK',engine,flush=True)
     finally:
-        server.shutdown();server.server_close();fx.doCleanups()
+        release_open.set();server.shutdown();server.server_close();app.app.view_functions["open_work"]=real_open;fx.doCleanups()
 
 
 if __name__=='__main__':run()
