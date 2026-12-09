@@ -442,7 +442,12 @@ class PrintService:
                     self._handoff_log("warning", "marker_rejected", handoff,
                                       code="INVALID_ATOMIC_MARKER")
                     continue
+                started = time.monotonic()
                 result = self.enqueue_auto(str(handoff["order_id"]))
+                elapsed_ms = round((time.monotonic() - started) * 1000)
+                if elapsed_ms >= 1000:
+                    self._handoff_log("warning", "auto_prepare_timing", handoff,
+                                      queue_age_seconds=age_seconds, elapsed_ms=elapsed_ms)
                 if result.get("status") != "prepared":
                     code = str(result.get("reason") or "PREFLIGHT_REVIEW")[:100]
                     self._try_finish_handoff(
@@ -1040,7 +1045,12 @@ class PrintService:
                 "job_id": job_id, "code": "RECONCILE_REQUIRED"})
             raise PrintError("RECONCILE_REQUIRED", "舊列印活動已封鎖本次送出，請人工查核", 503)
         try:
+            vendor_started = time.monotonic()
             result = self.client.receive_task(claimed, file_url, callback_url)
+            vendor_ms = round((time.monotonic() - vendor_started) * 1000)
+            if str(key).startswith("auto-send-") and vendor_ms >= 1000:
+                self.app.app.logger.warning("print_auto_receive_timing order_ref=%s vendor_ms=%d",
+                                            self._handoff_ref(claimed["order_id"]), vendor_ms)
             taskid = str((result or {}).get("taskid") or (result or {}).get("task_id") or "").strip()
             if not taskid:
                 raise VendorAmbiguous("雲打印未回傳可確認的 taskid")

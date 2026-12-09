@@ -13,7 +13,8 @@ import threading
 import tempfile
 import time
 import logging
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from bisect import bisect_left
 from urllib.parse import urlsplit
@@ -291,7 +292,71 @@ def public_image(app, url):
     return raw
 
 
-def snapshot(app, design, order_id, model, style_id, upload_paths):
+def _source_batches(items, parallel):
+    # At most three simultaneous operations and 12 MiB of small originals.
+    # A single large source is allowed (existing limits) but runs by itself.
+    count, byte_budget = (3, 12 * 1024 * 1024) if parallel else (1, 0)
+    batch, total = [], 0
+    for pair in items:
+        size = pair[1]['bytes']
+        if batch and (len(batch) == count or total + size > byte_budget):
+            yield batch
+            batch, total = [], 0
+        batch.append(pair)
+        total += size
+    if batch:
+        yield batch
+
+
+def _snapshot_sources(app, design, order_id, claims, upload_paths, parallel):
+    from design_sources import stored_path, read
+    layered = design.get('layer_contract_version') == 'multilayer-v1'
+    if layered:
+        from multilayer_templates import verify_source
+        items_by_source = {}
+        for item in nodes(design):
+            if item['type'] == 'image':
+                items_by_source.setdefault(item['sourceRef'], []).append(item)
+
+    def verified(entry):
+        source, claim = entry
+        raw = read(app, stored_path(app, claim))
+        digest = hashlib.sha256(raw).hexdigest()
+        if len(raw) != claim['bytes'] or digest != claim['sha256']:
+            raise ValueError('原始素材驗證失敗')
+        if layered:
+            for item in items_by_source.get(source, ()):
+                verify_source(design, item, raw)
+        return source, digest, (claim['width'], claim['height']), raw
+
+    def upload(entry):
+        intended, raw = entry
+        app.upload_private_bytes(intended, raw)
+
+    result = {}
+    promoted = set(upload_paths)
+    parallel = parallel and len(claims) > 1
+    with (ThreadPoolExecutor(max_workers=3) if parallel else nullcontext()) as pool:
+        run = pool.map if pool else map
+        for batch in _source_batches(claims.items(), parallel):
+            writes = {}
+            # Validate the entire bounded batch before writing any of its files.
+            for source, digest, size, raw in run(verified, batch):
+                intended = f'orders/{order_id}/sources/{digest}.png'
+                path = intended if app.USE_SUPABASE else intended.replace('/', '_')
+                if path not in promoted:
+                    promoted.add(path)
+                    upload_paths.append(path)
+                    writes[intended] = raw
+                result[source] = (path, size)
+            for _ in run(upload, writes.items()):
+                pass
+            del writes, raw
+    # The executor joins all in-flight writes on errors before caller cleanup.
+    return result
+
+
+def snapshot(app, design, order_id, model, style_id, upload_paths, *, parallel_sources=False):
     from print_center import _complete_model_style_profile
     from catalog_products import product_type
     from physical_film import frame_for, validate_png
@@ -317,7 +382,7 @@ def snapshot(app, design, order_id, model, style_id, upload_paths):
             logical['width'] / logical['height'] - frame['width'] / frame['height']
         ) > .00001:
             raise ValueError('底膜設計未使用已校準的實物畫布')
-    from design_sources import receipt, stored_path, read
+    from design_sources import receipt
     seen={};total=0
     pixels=0
     for item in nodes(design):
@@ -341,25 +406,7 @@ def snapshot(app, design, order_id, model, style_id, upload_paths):
     mask_width,mask_height=image_bytes(mask)
     if pixels+mask_width*mask_height>MAX_SOURCE_PIXELS:
         raise ValueError('原始素材與生產遮罩總像素過多，請減少圖片')
-    # Full preflight before promotion; no partial uploads when total guards fail.
-    for src, claim in list(seen.items()):
-        raw = read(app, stored_path(app, claim))
-        digest = hashlib.sha256(raw).hexdigest()
-        if len(raw) != claim['bytes'] or digest != claim['sha256']:
-            raise ValueError('原始素材驗證失敗')
-        # The upload receipt records the dimensions of this exact validated PNG.
-        size = (claim['width'], claim['height'])
-        if design.get('layer_contract_version') == 'multilayer-v1':
-            from multilayer_templates import verify_source
-            for source_item in nodes(design):
-                if source_item.get('sourceRef') == src:
-                    verify_source(design, source_item, raw)
-        intended = f'orders/{order_id}/sources/{digest}.png'
-        path = intended if app.USE_SUPABASE else intended.replace('/', '_')
-        if path not in upload_paths:
-            upload_paths.append(path)
-            app.upload_private_bytes(intended, raw)
-        seen[src] = (path, size)
+    seen = _snapshot_sources(app, design, order_id, seen, upload_paths, parallel_sources)
     for item in nodes(design):
         if item['type']!='image':continue
         src=item['sourceRef']
