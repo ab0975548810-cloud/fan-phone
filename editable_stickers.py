@@ -341,7 +341,8 @@ def _snapshot_sources(app, design, order_id, claims, upload_paths, parallel):
         for batch in _source_batches(claims.items(), parallel):
             writes = {}
             # Validate the entire bounded batch before writing any of its files.
-            for source, digest, size, raw in run(verified, batch):
+            verified_batch = list(run(verified, batch))
+            for source, digest, size, raw in verified_batch:
                 intended = f'orders/{order_id}/sources/{digest}.png'
                 path = intended if app.USE_SUPABASE else intended.replace('/', '_')
                 if path not in promoted:
@@ -351,7 +352,7 @@ def _snapshot_sources(app, design, order_id, claims, upload_paths, parallel):
                 result[source] = (path, size)
             for _ in run(upload, writes.items()):
                 pass
-            del writes, raw
+            del writes, verified_batch, raw
     # The executor joins all in-flight writes on errors before caller cleanup.
     return result
 
