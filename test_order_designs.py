@@ -34,6 +34,71 @@ class OrderDesignTests(fx.EditableTests):
     def save(self,order,work,design,client=None):
         return (client or self.client).post(f'/api/admin/order-design/{order}/save',headers=HEADERS,json={'work':work['work'],'design':design})
 
+    def test_first_open_archive_bounds_parallel_copies_and_preserves_sources(self):
+        import threading
+        import time
+        from types import SimpleNamespace
+        import order_designs as designs
+        prefix = 'orders/fixture/sources/'
+        images = [prefix + str(i) + '.png' for i in range(9)]
+        mask, preview = prefix + 'mask.png', prefix + 'preview.png'
+        order = {'id': 'fixture', 'design_json': {
+            'objects': [{'type': 'image', 'src': path} for path in images],
+            'production': {'maskPath': mask}, 'editorContext': {'previewPath': preview}}}
+        source = {path: bytes([i]) for i, path in enumerate([*images, mask, preview])}
+        uploaded = {}
+        lock = threading.Lock()
+        active = peak = 0
+
+        def remote_read(_, path):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                time.sleep(.03)
+                return source[path]
+            finally:
+                with lock:
+                    active -= 1
+
+        def store(_, order_id, raw):
+            self.assertEqual(order_id, order['id'])
+            key = f'archive/{raw.hex()}'
+            with lock:
+                self.assertNotIn(key, uploaded)
+                uploaded[key] = raw
+            return key
+
+        module = SimpleNamespace(USE_SUPABASE=True)
+        with mock.patch.object(designs, 'check_restore'), mock.patch.object(designs, 'uses_r2', return_value=True), \
+             mock.patch.object(designs, 'r2_client'), mock.patch.object(designs, 'read', side_effect=remote_read) as read, \
+             mock.patch.object(designs, 'persist_asset', side_effect=store):
+            archived = designs.archive(module, order)
+            self.assertEqual(peak, 3)
+            self.assertEqual([uploaded[o['src']] for o in archived['objects']], [source[p] for p in images])
+            self.assertEqual(uploaded[archived['production']['maskPath']], source[mask])
+            self.assertEqual(order['design_json']['objects'][0]['src'], images[0])
+            read.reset_mock()
+            order['design_json']['objects'][-1]['src'] = 'orders/foreign/sources/a.png'
+            with self.assertRaisesRegex(ValueError, '可信任的私有素材'):
+                designs.archive(module, order)
+            read.assert_not_called()
+
+    def test_quick_shell_does_not_read_or_write_orders_and_stays_private(self):
+        order = self.create_original()
+        route = f'/admin/order-design/{order}?quick=1'
+        with mock.patch.object(app.commerce.store, 'order', side_effect=AssertionError('shell order read')), \
+             mock.patch.object(app.order_designs, 'version', side_effect=AssertionError('shell version read')):
+            self.assertEqual(app.app.test_client().get(route).status_code, 401)
+            shell = self.client.get(route)
+        self.addCleanup(shell.close)
+        self.assertEqual(shell.status_code, 200)
+        self.assertIn('no-store', shell.headers['Cache-Control'])
+        self.assertIn(b'bf-quick-editor', shell.data)
+        self.assertEqual(app.order_designs.rows(order), [])
+        self.assertEqual(self.open(order)['version'], 1)
+
     def test_revision_retention_cas_restart_and_no_business_mutation(self):
         order=self.create_original();original=app.commerce.store.order(order)
         commerce=copy.deepcopy(app.commerce.store.read())
