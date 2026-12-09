@@ -1881,6 +1881,39 @@ class PrintCenterTests(unittest.TestCase):
         self.assertTrue(dashboard["rows"][0]["prior_physical_activity"])
         self.assertEqual(dashboard["rows"][0]["job"]["id"], latest["id"])
 
+    def test_new_order_cutoff_never_sends_old_prepared_jobs(self):
+        self.save_profile()
+        service = app.print_center
+        old_id, new_id = self.create_order(), self.create_order()
+        service.recover_auto_handoffs_once()
+        old = service.store.latest_job(old_id)
+        new = service.store.latest_job(new_id)
+        self.assertIsNotNone(old)
+        self.assertIsNotNone(new)
+        cutoff = 2000000000
+        native = mock.Mock()
+        native.claim_print_handoffs_since.return_value = []
+        original_order = service.app.commerce.store.order
+
+        def order(order_id):
+            row = original_order(order_id)
+            if row:
+                row["created_at_unix"] = cutoff if order_id == new_id else cutoff - 1
+            return row
+
+        with mock.patch.dict(os.environ, {"PRINT_AUTO_NEW_ORDERS_SINCE": str(cutoff)}), \
+             mock.patch.object(app, "SUPABASE", native), \
+             mock.patch.object(service.app.commerce.store, "order", side_effect=order), \
+             mock.patch.object(service, "send") as send:
+            self.assertTrue(service.auto_ready)
+            service.dispatch_auto_once()
+            send.assert_called_once_with(new["id"], service._auto_key("send", new["id"]))
+            native.claim_print_handoffs_since.assert_called_once_with(cutoff, 1, 600)
+        with mock.patch.dict(os.environ, {"PRINT_AUTO_NEW_ORDERS_SINCE": "invalid"}):
+            self.assertFalse(service.auto_ready)
+            self.assertTrue(service.vendor_ready)  # manual upload unaffected
+            self.assertEqual(service.dispatch_auto_once(), [])
+
     def test_auto_prepared_paging_skips_many_manual_jobs(self):
         self.save_profile()
         auto_order_id = self.create_order()

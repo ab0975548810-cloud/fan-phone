@@ -66,6 +66,34 @@ class PostgresData:
             (list(order_ids),),
         )
 
+    def claim_print_handoffs_since(self, minimum_order_time, limit, lease_seconds):
+        """Keep pre-activation work untouched; preserve the existing locked claim semantics."""
+        return self.run(
+            """
+            WITH candidates AS (
+                SELECT handoff.id
+                FROM public.print_handoffs handoff
+                JOIN public.orders sale ON sale.id = handoff.order_id
+                CROSS JOIN public.print_handoff_control control
+                WHERE handoff.marker_version = 'auto-print-handoff-v1'
+                  AND handoff.created_at >= control.release_cutoff
+                  AND sale.created_at_unix >= %s
+                  AND ((handoff.state IN ('PENDING','RETRY')
+                        AND coalesce(handoff.next_attempt_at, '-infinity'::timestamptz) <= now())
+                       OR (handoff.state = 'CLAIMED' AND handoff.lease_expires_at <= now()))
+                ORDER BY handoff.created_at, handoff.id
+                LIMIT %s FOR UPDATE OF handoff SKIP LOCKED
+            )
+            UPDATE public.print_handoffs handoff
+            SET state = 'CLAIMED', attempt_count = handoff.attempt_count + 1,
+                lease_token = gen_random_uuid(), lease_expires_at = now() + make_interval(secs => %s),
+                updated_at = now()
+            FROM candidates WHERE handoff.id = candidates.id
+            RETURNING to_jsonb(handoff)
+            """,
+            (minimum_order_time, limit, lease_seconds),
+        )
+
     @contextmanager
     def print_order_transaction(self, order_id):
         """Use the same per-order lock as print callbacks and send claims."""

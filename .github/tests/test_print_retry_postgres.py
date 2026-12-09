@@ -667,6 +667,29 @@ def verify_prepare_waits_for_callback_lock(adapter):
 # Exercise the actual production adapter, not the compatibility shim.
 adapter = PostgresData(os.environ.get("TEST_PRINT_APP_DSN", DSN))
 try:
+    # The bounded native claim uses the production app role. A pre-activation
+    # row is not leased, changed, or allowed to block the first new order.
+    activation = 2000000000
+    old_id = "auto-activation-old-" + uuid.uuid4().hex
+    new_id = "auto-activation-new-" + uuid.uuid4().hex
+    with psycopg.connect(DSN) as db:
+        for order_id, stamp in ((old_id, activation - 1), (new_id, activation)):
+            db.execute("""INSERT INTO public.orders
+                (id,customer_name,payment_method,model_id,model_name,style_id,style_name,
+                 unit_price,quantity,total,status,created_at_unix)
+                VALUES (%s,'fixture','cash','m','m','s','s',100,1,100,'待處理',%s)
+                """, (order_id, stamp))
+            db.execute("""INSERT INTO public.print_handoffs
+                (order_id,request_key,marker_version,state)
+                VALUES (%s,%s,'auto-print-handoff-v1','PENDING')""",
+                (order_id, order_id))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = list(pool.map(lambda _: adapter.claim_print_handoffs_since(activation, 1, 60), range(2)))
+    assert [row["order_id"] for batch in claims for row in batch] == [new_id], claims
+    with psycopg.connect(DSN) as db:
+        assert db.execute("SELECT state,attempt_count,lease_token FROM public.print_handoffs WHERE order_id=%s",
+                          (old_id,)).fetchone() == ("PENDING", 0, None)
+        db.execute("DELETE FROM public.orders WHERE id=ANY(%s)", ([old_id, new_id],))
     verify_prepare_waits_for_callback_lock(adapter)
     for i, (first, status) in enumerate(
         (("callback", "1"), ("callback", "2"), ("prepare", "1"), ("prepare", "2"))
