@@ -131,9 +131,37 @@ class PrintService:
         self.store = store or PrintStore(app_module)
         self.client = client or YunPrintClient()
 
+    def _auto_new_orders_since(self):
+        raw = os.environ.get("PRINT_AUTO_NEW_ORDERS_SINCE", "").strip()
+        if not raw:
+            return None
+        if not re.fullmatch(r"[1-9][0-9]{9}", raw) or not callable(
+                getattr(getattr(self.app, "SUPABASE", None), "claim_print_handoffs_since", None)):
+            raise ValueError("Auto print cutoff requires a valid Unix second and native PostgreSQL")
+        return int(raw)
+
     @property
     def auto_ready(self):
-        return bool(self.client.auto_enabled and self.vendor_ready)
+        if not (self.client.auto_enabled and self.vendor_ready):
+            return False
+        try:
+            self._auto_new_orders_since()
+        except ValueError:
+            return False
+        return True
+
+    def _auto_after_cutoff(self, order_id, cutoff):
+        order = self.app.commerce.store.order(order_id)
+        if not order:
+            return False
+        stamp = order.get("created_at_unix")
+        return type(stamp) is int and stamp >= cutoff
+
+    def _claim_auto_handoffs(self):
+        cutoff = self._auto_new_orders_since()
+        if cutoff is None:
+            return self.store.claim_handoffs(limit=1, lease_seconds=600)
+        return self.app.SUPABASE.claim_print_handoffs_since(cutoff, 1, 600)
 
     @property
     def vendor_ready(self):
@@ -353,7 +381,7 @@ class PrintService:
         # Claim only work that can start now. Leasing a batch before sequential
         # Storage reads/rendering lets later items expire before they even start.
         limit = max(1, min(int(limit), 50))
-        handoffs = self.store.claim_handoffs(limit=1, lease_seconds=600)
+        handoffs = self._claim_auto_handoffs()
         if not handoffs:
             return []
         try:
@@ -376,7 +404,7 @@ class PrintService:
         def claimed_in_turn():
             yield handoffs[0]
             for _ in range(limit - 1):
-                following = self.store.claim_handoffs(limit=1, lease_seconds=600)
+                following = self._claim_auto_handoffs()
                 if not following:
                     break
                 yield following[0]
@@ -498,7 +526,11 @@ class PrintService:
             self.app.app.logger.exception(
                 "Automatic handoff recovery failed; proceeding with already prepared jobs")
         results = []
-        for job in self.store.auto_prepared_jobs():
+        cutoff = self._auto_new_orders_since()
+        ready_jobs = (self.store.auto_prepared_jobs() if cutoff is None else
+                      self.store.auto_prepared_jobs(
+                          eligible_order=lambda order_id: self._auto_after_cutoff(order_id, cutoff)))
+        for job in ready_jobs:
             if not self.auto_ready:
                 break
             try:

@@ -648,7 +648,7 @@ class PrintStore:
         with self.connection() as db:
             return [self._decode(row) for row in db.execute("SELECT * FROM print_jobs ORDER BY updated_at DESC LIMIT ?", (limit,))]
 
-    def auto_prepared_jobs(self, limit=50):
+    def auto_prepared_jobs(self, limit=50, eligible_order=None):
         """Pending auto jobs, plus one bounded recovery for a crashed pre-claim send.
 
         A PREPARED job with an old IN_PROGRESS send request is recoverable only
@@ -734,7 +734,7 @@ class PrintStore:
                 by_job.setdefault(str(row.get("job_id") or ""), []).append(row)
             for job in jobs:
                 candidate = ready(job, by_job.get(str(job["id"]), []))
-                if candidate:
+                if candidate is not None and (eligible_order is None or eligible_order(job["order_id"])):
                     result.append(candidate)
                     if len(result) >= limit:
                         break
