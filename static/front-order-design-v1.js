@@ -141,7 +141,8 @@
       work=await api('/open');const d=work.design,p=d.production,c=d.editorContext||{};
       const profile={preview_mask_img:c.previewPath||p.maskPath,print_line_img:p.maskPath,print_w:p.printW,print_h:p.printH,print_x:c.printX||0,print_y:c.printY||0,print_angle:c.printAngle||0};
       if(p.filmFrame)Object.assign(profile,{film_bleed_mm:p.filmFrame.bleed,film_pages:p.filmFrame.sources,
-        film_rotated_xy:p.filmFrame.rotatedXY});
+        film_rotated_xy:p.filmFrame.rotatedXY,
+        ...(p.filmFrame.version==='physical-film-edge-v1'?{film_bleed_source:p.filmFrame.version}:{})});
       const model={id:d.modelId,name:c.modelName||d.modelId,status:true,brand:'訂單快照',product_type:c.productType||'phone_case',direct_style_id:d.styleId,case_profiles:{[d.styleId]:profile}};
       const style={id:d.styleId,name:c.styleName||d.styleId,status:true,product_type:model.product_type,price:1,colors:[]};
       shopData.models=[model];shopData.styles=[style];shopData.brands=['訂單快照'];
@@ -150,7 +151,7 @@
       restoringHistory=true;
       canvas.setDimensions(d.logicalCanvas);
       const editor=canvas;
-      const clip=BenfuwanPrintMask.ensureClip(editor,ctx.filmFrame?ctx.maskUrl:ctx.printLineUrl,false,ctx.filmFrame);
+      const clip=BenfuwanPrintMask.ensureClip(editor,BenfuwanPrintMask.usesRegisteredFilm(ctx.filmFrame)?ctx.maskUrl:ctx.printLineUrl,false,ctx.filmFrame);
       const objects=d.objects.concat(d.emptyTemplateSlots||[],d.editorGuides||[]);
       // Fabric already loads and decodes the assets. Check nested groups and
       // clip paths too, since Fabric may silently drop an undecodable child.

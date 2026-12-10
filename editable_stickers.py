@@ -294,7 +294,7 @@ def public_image(app, url):
 def snapshot(app, design, order_id, model, style_id, upload_paths):
     from print_center import _complete_model_style_profile
     from catalog_products import product_type
-    from physical_film import frame_for, validate_png
+    from physical_film import EDGE, frame_for, validate_png
     design=validate(copy.deepcopy(design))
     if design.get('layer_contract_version')=='multilayer-v1':
         from multilayer_templates import verify_design
@@ -313,9 +313,9 @@ def snapshot(app, design, order_id, model, style_id, upload_paths):
         raise ValueError('底膜的物理座標或出血設定已更新，請重新開啟設計')
     if frame:
         logical = design['logicalCanvas']
-        if design.get('orderDesignVersion') != 1 or abs(
+        if design.get('orderDesignVersion') != 1 or (frame['version'] != EDGE and abs(
             logical['width'] / logical['height'] - frame['width'] / frame['height']
-        ) > .00001:
+        ) > .00001):
             raise ValueError('底膜設計未使用已校準的實物畫布')
     from design_sources import receipt, stored_path, read
     seen={};total=0
@@ -339,6 +339,10 @@ def snapshot(app, design, order_id, model, style_id, upload_paths):
     if frame:
         validate_png(mask, frame)
     mask_width,mask_height=image_bytes(mask)
+    if frame and frame['version'] == EDGE and abs(
+        logical['width'] / logical['height'] - mask_width / mask_height
+    ) > .00001:
+        raise ValueError('底膜設計未保留原印圖比例')
     if pixels+mask_width*mask_height>MAX_SOURCE_PIXELS:
         raise ValueError('原始素材與生產遮罩總像素過多，請減少圖片')
     # Full preflight before promotion; no partial uploads when total guards fail.

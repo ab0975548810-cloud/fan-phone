@@ -350,7 +350,7 @@ def install(app):
         from print_center import _complete_model_style_profile
         from editable_stickers import public_image, VERSION
         from catalog_products import product_type
-        from physical_film import frame_for, validate_png
+        from physical_film import EDGE, frame_for, validate_png
         shop=app.cloud_get_json('shop_data',app.DATA_FILE,app.DEFAULT_SHOP_DATA)
         model=next((m for m in shop['models'] if m['id']==order['model_id']),None)
         profile=_complete_model_style_profile(model or {},order['style_id'])
@@ -373,7 +373,13 @@ def install(app):
            'remakeNotice':'全新重製草稿，使用建立草稿時設定；不是舊訂單原圖層恢復'}
         if frame:
             width=int(frame['width']*3+.5)
-            d['logicalCanvas']={'width':width,'height':width*frame['height']/frame['width']}
+            if frame['version'] == EDGE:
+                from PIL import Image
+                from io import BytesIO
+                with Image.open(BytesIO(mask_raw)) as source:
+                    d['logicalCanvas']={'width':width,'height':width*source.height/source.width}
+            else:
+                d['logicalCanvas']={'width':width,'height':width*frame['height']/frame['width']}
             d['production']['filmFrame']=frame
         check_restore(d)
         if not rows:

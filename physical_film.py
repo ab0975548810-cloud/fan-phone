@@ -6,6 +6,8 @@ from PIL import Image
 
 
 VERSION = 'physical-film-v1'
+EDGE = 'physical-film-edge-v1'
+MODE = 'film_bleed_source'
 DPI = Decimal(720)
 MM_PER_INCH = Decimal('25.4')
 KEY = 'film_bleed_mm'
@@ -35,11 +37,18 @@ def frame_for(profile):
         raise ValueError('固定毫米底膜需要正確的 W/H 與非負出血')
     frame = dict(version=VERSION, width=float(w), height=float(h),
                  left=float(x), top=float(y), angle=float(angle), bleed=float(bleed))
+    mode = profile.get(MODE)
+    if mode not in (None, '', EDGE):
+        raise ValueError('不支援此底膜出血模式')
+    if mode == EDGE:
+        if not Decimal(0) < bleed <= Decimal('1'):
+            raise ValueError('外緣延伸出血須大於 0 且不超過 1 mm')
+        frame['version'] = EDGE
     if bleed and angle % 360:
         # The desktop API does not specify the rotation pivot. The expanded
         # task's origin must be measured on the rotated fixture by the operator.
         frame['rotatedXY'] = coordinates(profile.get(ROTATED_XY), '有旋轉的出血任務需填寫校正後的瑞印 X / Y')
-    if PAGES in profile:
+    if mode != EDGE and PAGES in profile:
         frame['sources'] = profile[PAGES]
     for job_x, job_y, job_w, job_h in ((x, y, w, h), task_rectangle(frame)):
         if job_x < 0 or job_y < 0 or job_x + job_w > 200 or job_y + job_h > 230:
@@ -47,6 +56,8 @@ def frame_for(profile):
     width, height = pixels(frame)
     if not width or not height or width * height > 18_000_000:
         raise ValueError('底膜含出血的 720 DPI 圖檔超出像素上限')
+    if mode == EDGE and width * height > 4_000_000:
+        raise ValueError('底膜外緣延伸超出 720 DPI 像素上限')
     return frame
 
 
@@ -121,6 +132,11 @@ def source_page(raw, frame, *, preview=False, origin=None):
 def calibrate(profile, preview, production):
     """Persist measured page dimensions separately from the manual SKU fields."""
     frame = frame_for({key: value for key, value in profile.items() if key != PAGES})
+    if frame['version'] == EDGE:
+        for raw in (preview, production):
+            validate_png(raw, frame)
+        profile.pop(PAGES, None)
+        return
     origins = profile.get(ORIGINS) or {}
     if not isinstance(origins, dict):
         raise ValueError('底膜來源原點資料錯誤')
@@ -131,6 +147,13 @@ def calibrate(profile, preview, production):
 
 
 def validate_png(raw, frame, *, preview=False):
+    if frame.get('version') == EDGE:
+        with Image.open(BytesIO(raw)) as im:
+            if im.format != 'PNG' or im.width * im.height > 32_000_000:
+                raise ValueError('底膜遮罩須為有效的透明 PNG')
+            if im.convert('RGBA').getchannel('A').getextrema() != (0, 255):
+                raise ValueError('底膜遮罩須包含實心範圍與透明區域')
+        return
     page = (frame.get('sources') or {}).get('preview' if preview else 'production')
     if not page or source_page(raw, frame, preview=preview, origin=(page['x'], page['y'])) != page:
         raise ValueError('底膜來源頁面尺寸或 DPI 已變更，請重新核對來源定位')

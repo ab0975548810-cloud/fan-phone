@@ -14,7 +14,7 @@
   function editorGeometry(model, profile, sourceFrame) {
     const width = Math.max(1, Math.round(profile.printW * 3));
     if (!isFilm(model)) return { width, height: Math.max(1, Math.round(profile.printH * 3)) };
-    if(profile.filmFrame)return {width,height:width*profile.printH/profile.printW};
+    if(profile.filmFrame && profile.filmFrame.version!=='physical-film-edge-v1')return {width,height:width*profile.printH/profile.printW};
     const frame = sourceFrame || filmFrames.get(profile.printUrl);
     if (!frame) throw new Error('背膜刀模尚未載入，請稍後再試。');
     // Fabric logical dimensions may be fractional: do not round each axis
@@ -24,7 +24,7 @@
 
   async function prepareEditorGeometry(model, styleId) {
     const profile = profileFor(model, styleId);
-    if (!isFilm(model)||profile.filmFrame) return editorGeometry(model, profile);
+    if (!isFilm(model)||(profile.filmFrame && profile.filmFrame.version!=='physical-film-edge-v1')) return editorGeometry(model, profile);
     if (!filmFrames.has(profile.printUrl)) {
       if (!filmLoads.has(profile.printUrl)) {
         filmLoads.set(profile.printUrl, new Promise((resolve, reject) => {
@@ -63,9 +63,10 @@
     const printY = Number(raw && raw.print_y) || 0;
     const printAngle = Number(raw && raw.print_angle) || 0;
     const filmBleed = Number(raw?.film_bleed_mm);
+    const edge=raw?.film_bleed_source==='physical-film-edge-v1';
     const filmFrame=isFilm(model)&&raw?.film_bleed_mm!=null
-      ?Object.freeze({version:'physical-film-v1',width:printW,height:printH,left:printX,top:printY,
-        angle:printAngle,bleed:filmBleed,sources:raw.film_pages,
+      ?Object.freeze({version:edge?'physical-film-edge-v1':'physical-film-v1',width:printW,height:printH,left:printX,top:printY,
+        angle:printAngle,bleed:filmBleed,...(!edge?{sources:raw.film_pages}:{}),
         ...(filmBleed>0&&printAngle%360?{rotatedXY:raw.film_rotated_xy}:{})})
       :null;
     const missing = [];
@@ -73,7 +74,7 @@
     if (!printUrl) missing.push('print_line_img');
     if (!Number.isFinite(printW) || printW <= 0) missing.push('print_w');
     if (!Number.isFinite(printH) || printH <= 0) missing.push('print_h');
-    if (filmFrame && (!filmFrame.sources?.preview || !filmFrame.sources?.production)) missing.push('film_pages');
+    if (filmFrame && !edge && (!filmFrame.sources?.preview || !filmFrame.sources?.production)) missing.push('film_pages');
     return Object.freeze({
       ready: missing.length === 0, missing, previewUrl, printUrl, printW, printH,
       printX, printY, filmFrame,

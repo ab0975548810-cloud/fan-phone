@@ -81,6 +81,7 @@
       print_h: value('model-profile-h'),
       print_angle: value('model-profile-angle', '0'),
       film_bleed_mm: value('model-profile-film-bleed'),
+      film_bleed_source: value('model-profile-film-bleed-source'),
       film_positions: filmPositionFields.map(filmPosition),
     });
   }
@@ -160,7 +161,12 @@
         <input id="model-profile-film-${kind}-${axis}" type="number" step="0.01" value="${esc(values?.[index] ?? '')}"></label>`).join('')}</div></div>`;
     return `<div class="field"><label for="model-profile-film-bleed">固定毫米出血（每邊 mm，留空沿用舊版）</label>
       <input id="model-profile-film-bleed" type="number" step="0.01" min="0" value="${esc(profile.film_bleed_mm ?? '')}">
-      <small>W / H 以已校正的實物為準，瑞印任務寬高各加兩倍出血。兩張 PNG 需保留 CorelDRAW 整頁及 DPI。全頁比實物大時，請填頁面左上到實物原點的距離。</small>
+      <label for="model-profile-film-bleed-source">出血來源</label>
+      <select id="model-profile-film-bleed-source">
+        <option value="">以保留 DPI 的整頁 PNG 校正</option>
+        <option value="physical-film-edge-v1" ${profile.film_bleed_source==='physical-film-edge-v1'?'selected':''}>沿現有印檔外緣延伸（保留孔位）</option>
+      </select>
+      <small>W / H 以已校正的實物為準。沿現有印檔延伸不需 PNG DPI 或來源原點，保持原圖與孔位；透明設計不補成不透明。</small>
       ${coordinateRow('preview','預覽 PNG 的實物原點',profile.film_origins_mm?.preview,profile.film_pages?.preview)}
       ${coordinateRow('production','打印線圖 PNG 的實物原點',profile.film_origins_mm?.production,profile.film_pages?.production)}
       ${coordinateRow('rotated','旋轉並加出血時，校正後的瑞印任務原點',profile.film_rotated_xy)}</div>`;
@@ -244,11 +250,16 @@
       if(!Number.isFinite(profile.film_bleed_mm)||profile.film_bleed_mm<0)
         return notify('固定毫米底膜需要非負出血');
       const [preview, production, rotated] = filmPositionFields.map(filmPosition);
-      if ([preview, production, rotated].some(pair=>pair.some(Boolean) && !pair.every(Boolean)))
+      const edge=value('model-profile-film-bleed-source')==='physical-film-edge-v1';
+      if(edge){
+        if(!(profile.film_bleed_mm>0 && profile.film_bleed_mm<=1))return notify('外緣延伸出血須大於 0 且不超過 1 mm');
+        profile.film_bleed_source='physical-film-edge-v1';
+      }
+      if ((edge?[rotated]:[preview, production, rotated]).some(pair=>pair.some(Boolean) && !pair.every(Boolean)))
         return notify('原點 X / Y 請成對輸入');
       if (profile.film_bleed_mm>0 && profile.print_angle%360 && !rotated.every(Boolean))
         return notify('請填寫旋轉並加出血後，已核對的瑞印任務原點 X / Y');
-      profile.film_origins_mm = {
+      if(!edge) profile.film_origins_mm = {
         ...(preview.every(Boolean)?{preview:preview.map(Number)}:{}),
         ...(production.every(Boolean)?{production:production.map(Number)}:{})
       };

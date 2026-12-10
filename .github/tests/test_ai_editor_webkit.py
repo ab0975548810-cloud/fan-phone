@@ -3387,6 +3387,7 @@ if __name__ == '__main__':
     # broad editor suite. Any failure blocks this existing browser CI job.
     import subprocess
     subprocess.run([sys.executable, str(ROOT / '.github/tests/test_physical_film_browser.py')], check=True)
+    subprocess.run([sys.executable, str(ROOT / '.github/tests/test_film_edge_bleed_browser.py')], check=True)
     subprocess.run([sys.executable, str(ROOT / 'test_renderer_recovery.py')],
                    check=True, env={**os.environ, 'RUN_REAL_RENDERER_TEST': '1'})
     # Full revision proofs use the real canonical renderer; run in this job,
