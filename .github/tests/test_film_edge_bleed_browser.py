@@ -68,12 +68,15 @@ def run():
                 const output=api.renderEdgeBleed(c,mask,...dims,frame);
                 if(JSON.stringify(before)!==JSON.stringify([mark.left,mark.top,mark.width,mark.height]))
                     throw new Error('artwork transform changed');
+                // Use a genuinely empty artwork canvas for the transparency assertion.
+                c.remove(mark);
                 c.backgroundColor='transparent';
                 const blank=api.renderEdgeBleed(c,mask,...dims,frame);
                 return [old.toDataURL(),output.toDataURL(),blank.toDataURL()];
             }""",dict(url='data:image/png;base64,'+base64.b64encode(raw).decode(),frame=frame,nominal=nominal,dims=dims))
             old,new,blank = map(decode,data)
-            assert new.size==dims and not blank.getchannel('A').getbbox()
+            assert new.size == blank.size == dims, (engine, w, new.size, blank.size, dims)
+            assert not blank.getchannel('A').getbbox(), (engine, w, 'empty art gained ink')
             dx,dy = [(n-o+1)//2 for n,o in zip(dims,nominal)]
             aligned = Image.new('RGBA', dims)
             aligned.paste(old,(dx,dy))
