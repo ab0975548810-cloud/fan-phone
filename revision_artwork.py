@@ -6,7 +6,28 @@ from design_sources import read
 from order_designs import asset_paths, check_restore, persist_asset, protect_layers
 
 
-def render_revision(app, order_id, document, *, include_mockup=False):
+_MAX_ARCHIVE_REUSE_BYTES = 48 * 1024 * 1024
+
+
+def _archive_reader(app, limit=_MAX_ARCHIVE_REUSE_BYTES):
+    """Reuse immutable asset bytes only within the same revision proof."""
+    saved = {}
+    retained = 0
+
+    def load(path):
+        nonlocal retained
+        if path in saved:
+            return saved[path]
+        raw = read(app, path)
+        if retained + len(raw) <= limit:
+            saved[path] = raw
+            retained += len(raw)
+        return raw
+
+    return load
+
+
+def render_revision(app, order_id, document, *, include_mockup=False, read_archive=None):
     """Adapt validated archived private assets without weakening the order renderer."""
     import editable_stickers
     check_restore(document)
@@ -18,7 +39,7 @@ def render_revision(app, order_id, document, *, include_mockup=False):
     for path in paths:
         if not isinstance(path, str) or not path.startswith(archive_prefix) or '..' in path or '\\' in path:
             raise ValueError('修改版素材不屬於此訂單的私有封存')
-        raw = read(app, path)
+        raw = read_archive(path) if read_archive is not None else read(app, path)
         hashed = hashlib.sha256(raw).hexdigest()
         if not path.endswith(hashed + '.png'):
             raise ValueError('修改版封存素材雜湊不符')
@@ -45,7 +66,8 @@ def prepare(app, order_id, original, candidate):
     from pixel_order_designs import historical_profile, png, sha
     unavailable = {'mode': 'layered-v1', 'profile': None}
     try:
-        output, mockup = render_revision(app, order_id, candidate, include_mockup=True)
+        read_archive = _archive_reader(app)
+        output, mockup = render_revision(app, order_id, candidate, include_mockup=True, read_archive=read_archive)
         output_image = png(output, dpi=True)
         preview_path = persist_asset(app, order_id, output)
         mockup_path = persist_asset(app, order_id, mockup)
@@ -57,7 +79,7 @@ def prepare(app, order_id, original, candidate):
             return {**unavailable, 'reason': '缺少原始列印任務定位證據；草稿已保存，禁止送印'}
         check_restore(original)
         protect_layers(original, candidate)
-        base_raw = render_revision(app, order_id, original)
+        base_raw = render_revision(app, order_id, original, read_archive=read_archive)
         base_image = png(base_raw, dpi=True)
         profile = historical_profile(app, {'id': order_id}, base_raw, base_image.size)
         if not profile:
