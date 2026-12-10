@@ -90,28 +90,40 @@
   }
   async function save(sendNow=false){
     if(!work||saving||!ready)return;
-    clearTimeout(historyTimer);recordHistory();
-    if(sendNow&&!dirty&&work.version<2){toast('請先修改設計');return;}
     saving=true;
     const buttons=[document.getElementById('order-design-save'),document.querySelector('#page-editor .done')];
     const status=document.getElementById('order-design-status');
+    const finish=buttons[1], originalLabel=finish.textContent;
+    const progress=(label,message)=>{
+      if(sendNow)finish.textContent=label;
+      status.textContent=message;
+    };
     buttons.forEach(button=>button.disabled=true);
+    if(sendNow)finish.setAttribute('aria-busy','true');
+    progress('處理中…','正在整理圖層…');
+    let uploaded=null;
     try{
+      // Let the browser display the locked button before serializing large designs.
+      await new Promise(resolve=>setTimeout(resolve,0));
+      clearTimeout(historyTimer);recordHistory();
+      if(sendNow&&!dirty&&work.version<2){status.textContent='請先修改設計';toast(status.textContent);return;}
       if(dirty||!sendNow){
         const submitted=generation;
-        status.textContent='正在儲存設計並輸出 720 DPI 生產圖…';
-        let uploaded=null;
-        try{
-          const design=await serialize();uploaded=await BenfuwanDesignSources.prepare(design);
-          const result=await api('/save',{work:work.work,design:uploaded});
-          work={...work,version:result.version,hash:result.hash,work:result.work};
-          dirty=generation!==submitted;
-        }finally{if(uploaded)await BenfuwanDesignSources.release(uploaded);}
+        progress('準備圖檔…','正在準備原始素材…');
+        const design=await serialize();uploaded=await BenfuwanDesignSources.prepare(design);
+        progress('產生印檔…','正在儲存設計並輸出 720 DPI 生產圖…');
+        const result=await api('/save',{work:work.work,design:uploaded});
+        work={...work,version:result.version,hash:result.hash,work:result.work};
+        dirty=generation!==submitted;
+        // The saved version now owns immutable assets. Release temporary uploads
+        // independently; neither release nor its network response gates dispatch.
+        void BenfuwanDesignSources.release(uploaded);
+        uploaded=null;
         status.textContent=`V${work.version} 草稿已保存；原生產圖未變更`;
       }
       if(!sendNow)return;
       if(dirty)throw Error('儲存期間設計又有變更，請按「完成」儲存最新修改');
-      status.textContent=`V${work.version} 已儲存，正在確認瑞印任務…`;
+      progress('送瑞印中…',`V${work.version} 已儲存，正在確認瑞印任務…`);
       const result=await BenfuwanRevisionReview.finish(orderId,work);
       status.textContent=`V${result.version} 傳送成功 · 瑞印任務編號 ${result.vendorTaskId}`;
       if(!dirty)BenfuwanRevisionReview.returnToOrders(orderId,result);
@@ -119,7 +131,11 @@
     }catch(error){
       status.textContent=(sendNow&&work.version>=2&&!dirty?`V${work.version} 已儲存。 `:'')+error.message;
       toast(status.textContent);
-    }finally{saving=false;buttons.forEach(button=>button.disabled=false);}
+    }finally{
+      if(uploaded)void BenfuwanDesignSources.release(uploaded);
+      if(sendNow){finish.removeAttribute('aria-busy');finish.textContent=originalLabel;}
+      saving=false;buttons.forEach(button=>button.disabled=false);
+    }
   }
   async function compare(){
     if(!work||saving||!ready)return;
