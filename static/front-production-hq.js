@@ -75,24 +75,31 @@
     const maskApi=window.BenfuwanPrintMask;
     if(!maskApi)throw new Error('高清生產圖元件尚未載入，請重新整理後再試。');
     const frame=context.filmFrame;
+    const registered=maskApi.usesRegisteredFilm(frame);
     const border=frame?2*frame.bleed:0;
     const width=pixelsForMm(context.printW+border),height=pixelsForMm(context.printH+border);
     if(!(width>0&&height>0)||width*height>MAX_PIXELS)throw new Error('手機殼生產尺寸設定有誤，請聯絡店家。');
     const maskUrl=context.printLineUrl||'';
     if(!maskUrl)throw new Error('這個型號尚未設定可印範圍，請聯絡店家。');
-    const state=await maskApi.ensureClip(target,frame?context.maskUrl:maskUrl,true,frame);
-    const physicalMask=frame?await maskApi.loadImage(maskUrl,'打印線圖無法載入'):null;
+    const state=await maskApi.ensureClip(target,registered?context.maskUrl:maskUrl,true,frame);
+    const physicalMask=registered?await maskApi.loadImage(maskUrl,'打印線圖無法載入'):null;
     if(canvas!==target||ctx!==context||context.printLineUrl!==maskUrl)throw new Error('型號或設計已切換，請重新按「完成」。');
     await new Promise(resolve=>requestAnimationFrame(resolve));
-    const output=frame?maskApi.renderPhysicalFilm(target,physicalMask,width,height,frame)
+    const output=registered?maskApi.renderPhysicalFilm(target,physicalMask,width,height,frame)
+      :frame?maskApi.renderEdgeBleed(target,state.mask,width,height,frame)
       :maskApi.renderPrint(target,state.mask,width,height);
     let data;
     try{
       data=pngDensity(output.toDataURL('image/png'));
       if(canvas!==target||ctx!==context||context.printLineUrl!==maskUrl)throw new Error('型號或設計已切換，請重新按「完成」。');
-      if(frame){
+      if(registered){
         const previewWidth=pixelsForMm(context.printW),previewHeight=pixelsForMm(context.printH);
         const preview=maskApi.renderPhysicalFilm(target,state.image,previewWidth,previewHeight,frame,true);
+        try{showFilmProductionPreview(preview,context,previewWidth,previewHeight,true);}
+        finally{preview.width=preview.height=1;}
+      }else if(frame){
+        const previewWidth=pixelsForMm(context.printW),previewHeight=pixelsForMm(context.printH);
+        const preview=maskApi.renderPrint(target,state.mask,previewWidth,previewHeight);
         try{showFilmProductionPreview(preview,context,previewWidth,previewHeight,true);}
         finally{preview.width=preview.height=1;}
       }else showFilmProductionPreview(output,context,width,height);
@@ -101,7 +108,7 @@
     }
     context.printBase64=data;
     context.productionMeta={ppm:PPM,dpi:720,width,height,...(frame?{filmFrame:frame}:{maskBounds:{...state.mask.bounds}})};
-    if(frame){
+    if(registered){
       const overlay=document.getElementById('preview-phone-mask');
       if(overlay)overlay.style.display='none';
       document.getElementById('preview-title').textContent=[context.modelName,context.styleName].filter(Boolean).join('・');
@@ -126,7 +133,7 @@
     context.productionMeta=null;
     const work=gate.begin(context,async()=>{
       let result;
-      if(!context.filmFrame){
+      if(!window.BenfuwanPrintMask.usesRegisteredFilm(context.filmFrame)){
         result=typeof oldOpen==='function'?await oldOpen.apply(this,arguments):undefined;
         if(canvas!==target||ctx!==context||!context.mockupBase64)throw new Error('預覽尚未完成，請再試一次。');
       }

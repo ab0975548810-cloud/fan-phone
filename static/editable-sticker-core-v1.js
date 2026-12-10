@@ -210,17 +210,29 @@
       c.getObjects().forEach(o=>o.set('objectCaching',false));
       const image=await new Promise((resolve,reject)=>{const im=new Image();im.onload=()=>resolve(im);im.onerror=()=>reject(Error('生產遮罩無法載入'));im.src=maskSrc;});
       const frame=data.production?.filmFrame;
-      const output=frame?BenfuwanPrintMask.renderPhysicalFilm(c,image,width,height,frame)
-        :BenfuwanPrintMask.renderPrint(c,BenfuwanPrintMask.normalizeMaskImage(image),width,height);
+      const masks=BenfuwanPrintMask, registered=masks.usesRegisteredFilm(frame);
+      const normalized=registered?null:masks.normalizeMaskImage(image);
+      const output=registered?masks.renderPhysicalFilm(c,image,width,height,frame)
+        :frame?masks.renderEdgeBleed(c,normalized,width,height,frame)
+        :masks.renderPrint(c,normalized,width,height);
       try{
         const png=output.toDataURL('image/png');
         let preview;
         if(previewSrc){
           const masks=BenfuwanPrintMask;
-          if(frame){
+          if(registered){
             const scale=1200/Math.max(frame.width,frame.height);
             const guide=await masks.loadImage(previewSrc,'商品預覽無法載入');
             preview=masks.renderPhysicalFilm(c,guide,Math.round(frame.width*scale),Math.round(frame.height*scale),frame,true);
+          }else if(frame){
+            const w=Math.round(frame.width*720/25.4),h=Math.round(frame.height*720/25.4);
+            const nominal=masks.renderPrint(c,normalized,w,h);
+            try{
+              const scale=Math.min(1,1200/Math.max(w,h));
+              preview=document.createElement('canvas');
+              preview.width=Math.max(1,Math.round(w*scale));preview.height=Math.max(1,Math.round(h*scale));
+              preview.getContext('2d').drawImage(nominal,0,0,preview.width,preview.height);
+            }finally{nominal.width=nominal.height=1;}
           }else if(productType==='camera_film'){
             const scale=Math.min(1,1200/Math.max(width,height));
             preview=document.createElement('canvas');
