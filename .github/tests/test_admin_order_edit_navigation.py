@@ -41,6 +41,21 @@ def run():
                 raise AssertionError('preview never became visible before design response')
         return real_open(target)
     app.app.view_functions['open_work']=gated_open
+    # Mirror production: previews go to an HTTPS storage host with no CORS
+    # header, while connect-src permits same-origin fetch only.
+    from flask import redirect, request
+    def signed_fixture_preview():
+        if request.path==f'/api/admin/order_file/{order_id}/preview':
+            from flask import session
+            if not session.get('logged_in'):
+                return app.no_cache_json({'status':'error'},401)
+            return redirect('https://private-r2-fixture.invalid/preview.png',302)
+    def restrict_editor_connections(response):
+        if request.path==f'/admin/order-design/{order_id}':
+            response.headers['Content-Security-Policy']="connect-src 'self'; img-src 'self' https: data: blob:"
+        return response
+    app.app.before_request_funcs.setdefault(None,[]).append(signed_fixture_preview)
+    app.app.after_request_funcs.setdefault(None,[]).append(restrict_editor_connections)
     server=make_server('127.0.0.1',0,app.app,threaded=True)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     base='http://127.0.0.1:'+str(server.server_port)
@@ -50,7 +65,11 @@ def run():
             browser=getattr(p,engine).launch()
             context=browser.new_context(viewport={'width':390 if engine=='webkit' else 1280,'height':844},has_touch=engine=='webkit')
             context.add_cookies([{'name':c.key,'value':c.value,'url':base} for c in fx.client._cookies.values()])
-            page=context.new_page();popups=[];errors=[]
+            page=context.new_page();popups=[];errors=[];preview_requests=[]
+            def private_preview(route):
+                preview_requests.append(route.request.resource_type)
+                route.fulfill(status=200,content_type='image/png',body=fixtures.fx.image())
+            page.route('https://private-r2-fixture.invalid/preview.png',private_preview)
             page.on('popup',lambda popup:popups.append(popup))
             page.on('pageerror',lambda error:errors.append(str(error)))
             page.on('dialog',lambda dialog:dialog.accept())
@@ -69,6 +88,7 @@ def run():
             wait(page,"document.querySelector('#bf-quick-editor img')?.naturalWidth>0",timeout=15000)
             assert page.evaluate("!document.querySelector('#order-design-save') || document.querySelector('#order-design-save').disabled")
             assert opened_count==[order_id]
+            assert preview_requests==["image"],preview_requests
             release_open.set()
             wait(page,"document.querySelector('#order-design-save')?.disabled===false")
             assert page.locator("#bf-quick-editor").count()==0
@@ -103,7 +123,7 @@ def run():
             anonymous.close();context.close();browser.close()
             print('ADMIN_ORDER_EDIT_SAME_TAB_AUTH_RELOAD_V2_LEGACY_OK',engine,flush=True)
     finally:
-        release_open.set();server.shutdown();server.server_close();app.app.view_functions["open_work"]=real_open;fx.doCleanups()
+        release_open.set();server.shutdown();server.server_close();app.app.view_functions["open_work"]=real_open;app.app.before_request_funcs[None].remove(signed_fixture_preview);app.app.after_request_funcs[None].remove(restrict_editor_connections);fx.doCleanups()
 
 
 if __name__=='__main__':run()
