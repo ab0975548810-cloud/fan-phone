@@ -11,6 +11,7 @@ from flask import request
 from itsdangerous import BadSignature, URLSafeSerializer
 
 from design_sources import cleanup_plan, identity, owner, release, schedule_cleanup
+from object_storage import r2_client, uses_r2
 
 TTL = 60 * 60
 _SLOTS = threading.BoundedSemaphore(2)
@@ -76,12 +77,12 @@ def artifact_paths(app, order_id):
     return paths if app.USE_SUPABASE else [path.replace('/', '_') for path in paths]
 
 
-def archive_design(app, design, order_id, model, style_id, paths):
+def archive_design(app, design, order_id, model, style_id, paths, *, parallel_sources=False):
     from physical_film import KEY
     from print_center import _complete_model_style_profile
     from editable_stickers import configured, nodes, snapshot
     if configured(design):
-        return snapshot(app, design, order_id, model, style_id, paths)
+        return snapshot(app, design, order_id, model, style_id, paths, parallel_sources=parallel_sources)
     if KEY in (_complete_model_style_profile(model, style_id) or {}):
         raise ValueError('此底膜需使用最新版編輯器，請重新載入並儲存設計')
     if isinstance(design, dict):
@@ -167,7 +168,11 @@ def install(app):
             decoded = time.monotonic()
             cleanup_plan(app, order_id)
             intent_ready = time.monotonic()
-            frozen = archive_design(app, design, order_id, model, style['id'], [])
+            parallel_sources = uses_r2()
+            if parallel_sources:
+                r2_client()  # Construct boto3's shared client before starting worker threads.
+            frozen = archive_design(app, design, order_id, model, style['id'], [],
+                                    parallel_sources=parallel_sources)
             verify_production_png(print_raw, frozen)
             archive_ready = time.monotonic()
             with ThreadPoolExecutor(max_workers=2) as pool:
