@@ -107,6 +107,8 @@
     finally { output.width = output.height = mask.canvas.width = mask.canvas.height = 1; }
   }
 
+  const usesRegisteredFilm = frame => !!frame && frame.version !== 'physical-film-edge-v1';
+
   function ensureClip(target, url, retry = false, frame = null) {
     const key = [url, target.width, target.height, JSON.stringify(frame?.sources?.preview)].join('|');
     let state = states.get(target);
@@ -126,7 +128,7 @@
         const img = await loadImage(url, '可印範圍讀取失敗，請稍後重新預覽。');
         if (canvas !== target || states.get(target) !== state) throw new Error('型號已切換，請重新預覽。');
         state.image = img;
-        if (frame) {
+        if (usesRegisteredFilm(frame)) {
           state.guide = makeCanvas(1200, Math.round(1200 * frame.height / frame.width));
           drawRegisteredMask(state.guide.getContext('2d'), img, frame, true);
         } else {
@@ -152,7 +154,7 @@
     if (typeof canvas === 'undefined' || !canvas) return;
     const target = canvas, context = ctx;
     const overlayUrl = context.maskUrl || '';
-    const maskUrl = context.filmFrame ? overlayUrl : context.printLineUrl || '';
+    const maskUrl = usesRegisteredFilm(context.filmFrame) ? overlayUrl : context.printLineUrl || '';
     const overlay = document.getElementById('phone-mask');
     const editorGuide = document.getElementById('print-area-guide');
     if (editorGuide) editorGuide.style.display = 'none';
@@ -165,7 +167,7 @@
     ensureClip(target, maskUrl, false, context.filmFrame).then(async state => {
       if (canvas !== target || ctx !== context) return;
       applyEditorGuide(target, state.guide);
-      if (context.filmFrame) return;
+      if (usesRegisteredFilm(context.filmFrame)) return;
       return [state, await ensurePreviewOverlay(target, overlayUrl)];
     }).then(result => {
       if (!result) return;
@@ -248,6 +250,91 @@
     source.width = source.height = 1;
     maskLayer.width = maskLayer.height = 1;
     return output;
+  }
+
+  function edgeBleedPixels(art, shape, w, h, radius) {
+    // 4-connected outside only. Enclosed transparent holes are not eligible.
+    const outside = new Uint8Array(w * h), queue = new Int32Array(w * h);
+    let head = 0, tail = 0;
+    function enqueue(i) {
+      if (!outside[i] && shape[4 * i + 3] < 128) {
+        outside[i] = 1;
+        queue[tail++] = i;
+      }
+    }
+    for (let x=0;x<w;x++) { enqueue(x); enqueue((h-1)*w+x); }
+    for (let y=1;y<h-1;y++) { enqueue(y*w); enqueue(y*w+w-1); }
+    while (head<tail) {
+      const i=queue[head++],x=i%w;
+      if(x)enqueue(i-1);
+      if(x+1<w)enqueue(i+1);
+      if(i>=w)enqueue(i-w);
+      if(i+w<w*h)enqueue(i+w);
+    }
+    // For each row, precompute the nearest solid exterior-edge pixel.
+    const rows=new Int32Array(w*h).fill(-1);
+    for(let y=0;y<h;y++){
+      let near=-1;
+      for(let x=0;x<w;x++){
+        const i=y*w+x;
+        if (shape[4*i+3]>=128 && ((x&&outside[i-1]) || (x+1<w&&outside[i+1]) ||
+          (y&&outside[i-w]) || (y+1<h&&outside[i+w]))) near=x;
+        rows[i]=near;
+      }
+      near=-1;
+      for(let x=w-1;x>=0;x--){
+        const i=y*w+x;
+        if(rows[i]===x)near=x;
+        if(near>=0&&(rows[i]<0 || near-x<x-rows[i]))rows[i]=near;
+      }
+    }
+    // Round the physical offset up to the 720-DPI pixel grid (less than one
+    // pixel of quantization); keep the task envelope at the exact mm value.
+    const rasterRadius=Math.ceil(radius);
+    const extent=rasterRadius, limit=(rasterRadius+.5)**2;
+    for(let k=0;k<tail;k++){
+      const i=queue[k], x=i%w, y=(i-x)/w, dst=i*4;
+      if(art[dst+3])continue; // Never modify an original rendered pixel.
+      let best=limit, source=-1;
+      for(let j=Math.max(0,y-extent);j<=Math.min(h-1,y+extent);j++){
+        const dy=(j-y)**2;
+        if(dy>=best)continue;
+        const nearest=rows[j*w+x];
+        if(nearest<0)continue;
+        const distance=dy+(nearest-x)**2;
+        if(distance<best){best=distance;source=4*(j*w+nearest);}
+      }
+      if(source<0 || !art[source+3])continue; // Intentional transparency is not filled.
+      art[dst]=art[source];art[dst+1]=art[source+1];art[dst+2]=art[source+2];
+      art[dst+3]=Math.round(art[source+3]*Math.min(1,rasterRadius+.5-Math.sqrt(best)));
+    }
+  }
+
+  function renderEdgeBleed(target, mask, width, height, frame) {
+    const pxPerMm=720/25.4;
+    const w=Math.round(frame.width*pxPerMm),h=Math.round(frame.height*pxPerMm);
+    const radius=frame.bleed*pxPerMm;
+    // Align the already rendered artwork without scaling it for the larger task.
+    const left=Math.ceil((width-w)/2), top=Math.ceil((height-h)/2);
+    if(!(radius>0&&radius<=pxPerMm&&left>=0&&top>=0&&width*height<=4000000))
+      throw new Error('底膜出血範圍無效');
+    const nominal=renderPrint(target,mask,w,h), output=makeCanvas(width,height);
+    let silhouette, contour;
+    try {
+      silhouette=resampleMask(mask,w,h);contour=makeCanvas(width,height);
+      const g=output.getContext('2d',{willReadFrequently:true}), cg=contour.getContext('2d',{willReadFrequently:true});
+      g.drawImage(nominal,left,top);
+      cg.drawImage(silhouette,left,top);
+      const art=g.getImageData(0,0,width,height);
+      edgeBleedPixels(art.data,cg.getImageData(0,0,width,height).data,width,height,radius);
+      g.putImageData(art,0,0);
+      return output;
+    }catch(error){output.width=output.height=1;throw error;}
+    finally{
+      nominal.width=nominal.height=1;
+      if(silhouette)silhouette.width=silhouette.height=1;
+      if(contour)contour.width=contour.height=1;
+    }
   }
 
   function drawRegisteredMask(g, mask, frame, preview) {
@@ -557,6 +644,8 @@
     ensurePreviewOverlay,
     renderPrint,
     renderPhysicalFilm,
+    renderEdgeBleed,
+    usesRegisteredFilm,
     renderProductionMask,
     mountCroppedEditorFrame,
     pixelsForMm: mm => Math.round(Number(mm) * PIXELS_PER_MM)

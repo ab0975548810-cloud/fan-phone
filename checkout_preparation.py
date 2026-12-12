@@ -43,12 +43,14 @@ def canonical_hash(value):
 
 def catalog_stamp(model, style):
     from catalog_products import product_type
-    from physical_film import KEY, PAGES, ROTATED_XY
+    from physical_film import KEY, MODE, PAGES, ROTATED_XY
     from print_center import _complete_model_style_profile
     profile = _complete_model_style_profile(model, style['id'])
     keys = ('preview_mask_img', 'print_line_img', 'print_w', 'print_h', 'print_x', 'print_y', 'print_angle')
     if profile and KEY in profile:
         keys += (KEY, PAGES, ROTATED_XY)
+        if profile.get(MODE):
+            keys += (MODE,)
     return canonical_hash([model['id'], style['id'], product_type(model), style.get('price'),
                            (style.get('model_colors') or {}).get(model['id'], style.get('colors')),
                            [(profile or {}).get(key) for key in keys], model.get('preview_mask_img')])

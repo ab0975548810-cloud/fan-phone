@@ -877,6 +877,13 @@ class PrintService:
 
     def snapshot_profile(self, job_id, key):
         job = self.store.job(job_id)
+        if job and job.get("manual_independent") and getattr(self.app, "POSTGRES_MODE", False):
+            from uploaded_reprint import MODE
+            audits = self.app.SUPABASE.table("print_events").select("payload_json").eq(
+                "job_id", job_id).eq("event_type", "MANUAL_REPRINT_AUTHORIZED").execute().data
+            if any(isinstance(a.get("payload_json"), dict) and a["payload_json"].get("mode") == MODE for a in audits):
+                raise PrintError("PROFILE_LOCKED", "上傳補印參數已鎖定，不可套用其他定位")
+
         if not job:
             raise PrintError("JOB_NOT_FOUND", "找不到列印任務", 404)
         fingerprint = _payload_hash("profile_snapshot", job_id)
@@ -1711,7 +1718,21 @@ def install(app_module):
             raise PrintError('BAD_REQUEST', '分頁參數錯誤', 400)
         if offset < 0 or offset > 100000:
             raise PrintError('BAD_REQUEST', '分頁參數超出範圍', 400)
-        return app_module.no_cache_json({"status": "success", **service.dashboard(order_id or None, offset=offset)})
+        from uploaded_reprint import enabled as upload_reprint_enabled
+        return app_module.no_cache_json({"status": "success", "upload_reprint_enabled": upload_reprint_enabled(app_module),
+                                        **service.dashboard(order_id or None, offset=offset)})
+
+    @app.route("/api/admin/print/upload-reprint/check", methods=["POST"])
+    @guarded
+    def check_uploaded_reprint():
+        from uploaded_reprint import handle
+        return handle(app_module, service, send=False)
+
+    @app.route("/api/admin/print/upload-reprint/send", methods=["POST"])
+    @guarded
+    def send_uploaded_reprint():
+        from uploaded_reprint import handle
+        return handle(app_module, service, send=True)
 
     @app.route("/api/admin/print/resend-check")
     @guarded
@@ -1868,7 +1889,7 @@ def install(app_module):
         if request.path == "/admin" and response.status_code == 200 and response.mimetype == "text/html":
             response.direct_passthrough = False
             html = response.get_data(as_text=True)
-            src = "/static/admin-print-center.js?v=20261113page1"
+            src = "/static/admin-print-center.js?v=20261210uploadreprint"
             if src not in html:
                 response.set_data(html.replace("</body>", f'<link rel="stylesheet" href="/static/admin-print-center.css?v=20261019handoff3"><script src="{src}"></script></body>'))
             response.headers["Cache-Control"] = "no-store"

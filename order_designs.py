@@ -5,6 +5,7 @@ import io
 import json
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from functools import wraps
 
@@ -13,6 +14,7 @@ from itsdangerous import URLSafeTimedSerializer, BadSignature
 
 from editable_stickers import FONTS, ROOT, nodes, validate, image_bytes, store_generated
 from design_sources import read, receipt, stored_path, owner
+from object_storage import r2_client, uses_r2
 
 
 def digest(value):
@@ -194,6 +196,11 @@ def asset_paths(design):
     return paths
 
 
+# At most three private reads/copies per web worker, including simultaneous
+# operator requests. A failed open never publishes a partial design version.
+_RESTORE_ARCHIVE_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix='order-archive')
+
+
 def archive(app, order):
     design = copy.deepcopy(order.get('design_json'))
     try:check_restore(design)
@@ -204,12 +211,24 @@ def archive(app, order):
         from multilayer_templates import verify_seal
         verify_seal(app, design, order['id'])
     prefix = f'orders/{order["id"]}/sources/' if app.USE_SUPABASE else f'orders_{order["id"]}_sources_'
-    mapping = {}
-    for path in asset_paths(design):
+    paths = asset_paths(design)
+    for path in paths:
         if not isinstance(path, str) or not path.startswith(prefix) or '..' in path or '\\' in path:
             raise ValueError('原設計缺少可信任的私有素材來源')
-        try:mapping[path] = persist_asset(app, order['id'], read(app,path))
-        except (FileNotFoundError, OSError) as exc:raise ValueError('原始圖片素材已不存在，無法完整恢復') from exc
+
+    def save_source(path):
+        try:
+            return path, persist_asset(app, order['id'], read(app, path))
+        except (FileNotFoundError, OSError) as exc:
+            raise ValueError('原始圖片素材已不存在，無法完整恢復') from exc
+
+    if app.USE_SUPABASE and uses_r2() and len(paths) > 1:
+        r2_client()  # Initialize the shared S3 client in the request worker.
+        copies = [_RESTORE_ARCHIVE_POOL.submit(save_source, path) for path in sorted(paths)]
+        wait(copies)
+        mapping = dict(copy.result() for copy in copies)
+    else:
+        mapping = dict(save_source(path) for path in paths)
     def replace(value):
         if isinstance(value,str):return mapping.get(value,value)
         if isinstance(value,list):return [replace(v) for v in value]
@@ -297,9 +316,11 @@ def install(app):
     @app.app.route('/admin/order-design/<order_id>')
     @admin
     def page(order_id):
-        if request.args.get('pixel') != '1':
-            if not re.fullmatch(r'[A-Za-z0-9-]{1,100}',order_id):
-                raise ValueError('訂單識別無效')
+        if not re.fullmatch(r'[A-Za-z0-9-]{1,100}',order_id):
+            raise ValueError('訂單識別無效')
+        # The order list already identifies this order. Deliver its authenticated
+        # editor shell immediately; /open still validates the actual order and version.
+        if request.args.get('pixel') != '1' and request.args.get('quick') != '1':
             order=app.commerce.store.order(order_id)
             if not order:
                 return app.no_cache_json({'status':'error','msg':'訂單不存在'},404)
@@ -329,7 +350,7 @@ def install(app):
         from print_center import _complete_model_style_profile
         from editable_stickers import public_image, VERSION
         from catalog_products import product_type
-        from physical_film import frame_for, validate_png
+        from physical_film import EDGE, frame_for, validate_png
         shop=app.cloud_get_json('shop_data',app.DATA_FILE,app.DEFAULT_SHOP_DATA)
         model=next((m for m in shop['models'] if m['id']==order['model_id']),None)
         profile=_complete_model_style_profile(model or {},order['style_id'])
@@ -352,7 +373,13 @@ def install(app):
            'remakeNotice':'全新重製草稿，使用建立草稿時設定；不是舊訂單原圖層恢復'}
         if frame:
             width=int(frame['width']*3+.5)
-            d['logicalCanvas']={'width':width,'height':width*frame['height']/frame['width']}
+            if frame['version'] == EDGE:
+                from PIL import Image
+                from io import BytesIO
+                with Image.open(BytesIO(mask_raw)) as source:
+                    d['logicalCanvas']={'width':width,'height':width*source.height/source.width}
+            else:
+                d['logicalCanvas']={'width':width,'height':width*frame['height']/frame['width']}
             d['production']['filmFrame']=frame
         check_restore(d)
         if not rows:
@@ -388,7 +415,11 @@ def install(app):
                 raise
             store.append(order_id,0,design,actor(),'original')
             rows=store.rows(order_id)
-        latest=rows[-1];check_restore(latest['document'])
+        latest=rows[-1]
+        if latest['document'].get('mode')=='pixel-v1':
+            return app.no_cache_json({'status':'error','code':'PIXEL_SOURCE_AVAILABLE',
+                'msg':'使用原始生產圖開啟編輯器'},422)
+        check_restore(latest['document'])
         work=signer.dumps({'order':order_id,'version':latest['version'],'actor':actor(),'id':uuid.uuid4().hex})
         return app.no_cache_json({'status':'success','orderId':order_id,'version':latest['version'],'hash':latest['content_hash'],'work':work,
             'design':materialize(order_id,latest['version'],latest['document']),

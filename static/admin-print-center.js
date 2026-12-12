@@ -42,6 +42,8 @@
     const physical=Boolean(row.prior_physical_activity||j?.started_at||j?.completed_at||j?.ambiguous_operation==='prior_attempt_activity'||['PRINTING','COMPLETED'].includes(state));
     const thumb=row.preview_url?`<img class="pc-thumb" loading="lazy" src="${esc(row.preview_url)}" alt="訂單預覽">`:'<div class="pc-thumb pc-thumb-empty">無預覽</div>';
     let actions='';
+    if(window.pcUploadReprint&&row.has_print&&!isVoid&&row.style==='鏡頭底膜')
+      actions+=`<button type="button" data-pc="upload-reprint" data-order="${esc(row.order_id)}">補印上傳</button>`;
     if(row.binding_required&&!isVoid&&(!j||state==='PREPARED'))actions+=`<button class="primary" data-pc="binding" data-order="${esc(row.order_id)}">補綁列印 SKU</button>`;
     if(!j&&!isVoid&&!reviewHold&&row.has_print&&row.sku_id&&row.profile_available)actions+=`<button class="primary" data-pc="prepare" data-order="${esc(row.order_id)}">準備任務</button>`;
     if(j?.state==='PREPARED'&&!j.profile_complete&&row.profile_available)actions+=`<button data-pc="snapshot" data-job="${esc(j.id)}">套用參數快照</button>`;
@@ -80,7 +82,7 @@
   }
   async function json(url,opt={}){const r=await fetch(url,opt);let j={};try{j=await r.json()}catch(e){}if(!r.ok||j.status!=='success'){const err=new Error(j.msg||('HTTP '+r.status));err.code=j.code||'';throw err}return j}
   function renderHandoffs(data){const box=document.getElementById('pc-handoff-alert');if(!box)return;const alerts=data?.alerts||[];if(!alerts.length){box.hidden=true;box.innerHTML='';return}const review=alerts.filter(x=>x.state==='REVIEW'),failed=alerts.filter(x=>x.state==='FAILED'),recovering=alerts.filter(x=>['PENDING','CLAIMED','RETRY'].includes(x.state));const lines=[];if(review.length)lines.push(`${review.length} 筆自動交接需人工核對；上線前歷史漏單不會自動補送。`);if(failed.length)lines.push(`${failed.length} 筆自動交接已停止重試，請人工檢查。`);if(recovering.length)lines.push(`${recovering.length} 筆正在隔離恢復，系統不會建立重複任務。`);box.hidden=false;box.innerHTML=`<b>自動列印交接告警（本頁 ${alerts.length} 筆${data?.truncated?"，尚有更多":""}）</b><div>${lines.map(esc).join('<br>')}</div><div class="pc-handoff-orders">${alerts.map(x=>`<button type="button" data-pc="handoff-order" data-order="${esc(x.order_id||'')}"><span>${esc(x.order_id||x.order_ref)}</span><small>${esc(x.state)}・${esc(x.error_code||'—')}</small><b>查看</b></button>`).join('')}</div><div>${data?.offset?`<button data-pc="handoff-page" data-offset="${Math.max(0,data.offset-20)}">上一頁</button>`:''}${data?.next_offset!=null?`<button data-pc="handoff-page" data-offset="${data.next_offset}">下一頁</button>`:''}</div>`}
-  async function load(force=false){if(busy&&!force)return;const version=++loadVersion;busy=true;const box=document.getElementById('pc-grid');if(force&&box&&!rows.length)box.innerHTML='<div class="pc-empty">重新整理中…</div>';try{const p=new URLSearchParams({ts:String(Date.now())});if(exactOrderId)p.set('order_id',exactOrderId);const j=await json('/api/admin/print/jobs?'+p,{cache:'no-store'});if(version!==loadVersion)return;rows=j.rows||[];nextOffset=j.next_offset??null;window.pcVendorReady=!!j.vendor_ready;window.pcVendorConnected=!!j.vendor_connected;const cfg=document.getElementById('pc-config');cfg.className='pc-banner '+(j.vendor_ready?'':'warn');cfg.textContent=j.vendor_ready?`雲打印已接線（設備 ${j.device_id}）。送到銳印後，請由店員在銳印人工確認；網站不會啟動實體打印。`:'雲打印目前關閉，或憑證、HTTPS public URL、生產圖密鑰未完整設定；送到銳印會安全拒絕。';renderHandoffs(j.handoffs);render()}catch(e){if(version===loadVersion&&box)box.innerHTML=`<div class="pc-empty pc-error">${esc(e.message)}</div>`}finally{if(version===loadVersion)busy=false}}
+  async function load(force=false){if(busy&&!force)return;const version=++loadVersion;busy=true;const box=document.getElementById('pc-grid');if(force&&box&&!rows.length)box.innerHTML='<div class="pc-empty">重新整理中…</div>';try{const p=new URLSearchParams({ts:String(Date.now())});if(exactOrderId)p.set('order_id',exactOrderId);const j=await json('/api/admin/print/jobs?'+p,{cache:'no-store'});if(version!==loadVersion)return;rows=j.rows||[];nextOffset=j.next_offset??null;window.pcVendorReady=!!j.vendor_ready;window.pcUploadReprint=!!j.upload_reprint_enabled;window.pcVendorConnected=!!j.vendor_connected;const cfg=document.getElementById('pc-config');cfg.className='pc-banner '+(j.vendor_ready?'':'warn');cfg.textContent=j.vendor_ready?`雲打印已接線（設備 ${j.device_id}）。送到銳印後，請由店員在銳印人工確認；網站不會啟動實體打印。`:'雲打印目前關閉，或憑證、HTTPS public URL、生產圖密鑰未完整設定；送到銳印會安全拒絕。';renderHandoffs(j.handoffs);render()}catch(e){if(version===loadVersion&&box)box.innerHTML=`<div class="pc-empty pc-error">${esc(e.message)}</div>`}finally{if(version===loadVersion)busy=false}}
   async function loadMore(){
     if(loadingMore||busy||nextOffset===null||exactOrderId)return;
     const offset=nextOffset;loadingMore=true;render();
@@ -98,7 +100,55 @@
   async function operate(name,id,field='job_id'){
     const k=opKey(name,id);try{await json('/api/admin/print/'+(name==='snapshot'?'profile-snapshot':name),{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':k.value},body:JSON.stringify({[field]:id,idempotency_key:k.value})});sessionStorage.removeItem(k.slot);await load(true)}catch(e){if(e.code!=='RECONCILE_REQUIRED')sessionStorage.removeItem(k.slot);alert(e.message)}
   }
-  function onAction(event){const b=event.target.closest('[data-pc]');if(!b||b.disabled)return;const name=b.dataset.pc;if(name==='handoff-page'){b.disabled=true;return json('/api/admin/print/handoffs?offset='+encodeURIComponent(b.dataset.offset)).then(j=>renderHandoffs(j.handoffs)).catch(e=>{b.disabled=false;alert(e.message)})}if(name==='clear-exact'){exactOrderId='';triage='all';return load(true)}if(name==='handoff-order'){exactOrderId=b.dataset.order||'';triage='all';query='';const search=document.getElementById('pc-search');if(search)search.value='';return load(true)}if(name==='order')return window.BenfuwanOrdersV3?.openOrder(b.dataset.order);if(name==='binding')return openBinding(b.dataset.order);if(name==='send'&&!confirm('確定把任務送到銳印？送出後仍需店員在銳印人工確認才會打印。'))return;if(name==='cancel'&&!confirm('只能安全取消尚未開始打印的等待任務，確定取消？'))return;if(name==='retry'&&!confirm('確定重新建立這筆訂單的列印任務？舊任務紀錄會保留，新任務不會自動啟動實體打印。'))return;operate(name,name==='prepare'?b.dataset.order:b.dataset.job,name==='prepare'?'order_id':'job_id')}
+  function openUploadReprint(orderId) {
+    if(document.getElementById('pc-upload-reprint-modal'))return;
+    const dialog=document.createElement('dialog');dialog.id='pc-upload-reprint-modal';
+    dialog.innerHTML=`<h3>上傳新版 PNG 補印</h3>
+      <p>來源訂單：<b></b>｜1 張，不改原單、不收款</p>
+      <label>720 DPI 生產 PNG <input type="file" accept="image/png,.png"></label>
+      <p role="status">先核對新圖、尺寸和定位，再確認送到瑞印待列印。</p>
+      <button type="button" data-upload="close">關閉</button>
+      <button type="button" data-upload="check">核對印檔</button>
+      <button type="button" data-upload="send" disabled>確認送瑞印</button>`;
+    dialog.querySelector('b').textContent=orderId;
+    const f=dialog.querySelector('input'), status=dialog.querySelector('[role=status]');
+    const btn=kind=>dialog.querySelector('[data-upload="'+kind+'"]');
+    let ticket='',running=false;
+    f.onchange=()=>{ticket='';btn('send').disabled=true;status.textContent='先核對印檔再送出。';};
+    dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+    dialog.addEventListener('cancel',e=>{if(running)e.preventDefault();});
+    btn('close').onclick=()=>{if(!running)dialog.close();};
+    async function submit(kind) {
+      if(running)return;
+      const file=f.files[0];
+      if(!file){status.textContent='請先選新版 PNG。';return;}
+      if(kind==='send'&&(!ticket||!confirm('只補印 1 張。確認送入瑞印待列印？網站不會啟動實體印表機。')))return;
+      running=true;f.disabled=true;btn('check').disabled=btn('send').disabled=btn('close').disabled=true;
+      status.textContent=kind==='check'?'正在核對原圖、出血及定位…':'正在送瑞印；請勿重複送出…';
+      try {
+        const data=new FormData();data.append('order_id',orderId);data.append('artwork',file);
+        if(kind==='send')data.append('ticket',ticket);
+        const j=await json('/api/admin/print/upload-reprint/'+kind,
+          {method:'POST',headers:{'X-Upload-Reprint':'1'},body:data});
+        if(kind==='check'){
+          ticket=j.ticket;
+          const p=j.profile;
+          status.textContent=`已核對：${p.width_mm} × ${p.height_mm} mm，X ${p.left_mm}／Y ${p.top_mm} mm，${p.angle}°，1 張。`;
+        }else{
+          ticket='';status.textContent='瑞印已收件，任務編號 '+j.job.vendor_taskid+'；網站未啟動實體列印。';
+          void load(true);
+        }
+      }catch(error){
+        ticket='';status.textContent=kind==='send'?'未確認瑞印收件，先查任務紀錄，不要重送。 '+error.message:error.message;
+      }finally{
+        running=false;f.disabled=btn('check').disabled=btn('close').disabled=false;btn('send').disabled=!ticket;
+      }
+    }
+    btn('check').onclick=()=>submit('check');
+    btn('send').onclick=()=>submit('send');
+    document.body.appendChild(dialog);dialog.showModal();
+  }
+  function onAction(event){const b=event.target.closest('[data-pc]');if(!b||b.disabled)return;const name=b.dataset.pc;if(name==='upload-reprint')return openUploadReprint(b.dataset.order);if(name==='handoff-page'){b.disabled=true;return json('/api/admin/print/handoffs?offset='+encodeURIComponent(b.dataset.offset)).then(j=>renderHandoffs(j.handoffs)).catch(e=>{b.disabled=false;alert(e.message)})}if(name==='clear-exact'){exactOrderId='';triage='all';return load(true)}if(name==='handoff-order'){exactOrderId=b.dataset.order||'';triage='all';query='';const search=document.getElementById('pc-search');if(search)search.value='';return load(true)}if(name==='order')return window.BenfuwanOrdersV3?.openOrder(b.dataset.order);if(name==='binding')return openBinding(b.dataset.order);if(name==='send'&&!confirm('確定把任務送到銳印？送出後仍需店員在銳印人工確認才會打印。'))return;if(name==='cancel'&&!confirm('只能安全取消尚未開始打印的等待任務，確定取消？'))return;if(name==='retry'&&!confirm('確定重新建立這筆訂單的列印任務？舊任務紀錄會保留，新任務不會自動啟動實體打印。'))return;operate(name,name==='prepare'?b.dataset.order:b.dataset.job,name==='prepare'?'order_id':'job_id')}
   function openBinding(orderId){const row=rows.find(x=>x.order_id===orderId);if(!row?.legacy_order)return alert('這筆訂單已有財務 SKU 快照，不需要補綁');bindingEditing=row;const select=document.getElementById('pc-bind-sku'),candidates=row.sku_candidates||[];document.getElementById('pc-bind-order').textContent=`訂單 ${row.order_id}｜${row.model}・${row.style}`;select.innerHTML='<option value="">請選擇型號、系列與顏色完全相符的 SKU</option>'+candidates.map(s=>`<option value="${esc(s.id)}">${esc(s.model)}｜${esc(s.style)}｜${esc(s.color||'無顏色')}</option>`).join('');select.value=row.suggested_sku_id||'';select.disabled=!candidates.length;if(!candidates.length)select.innerHTML='<option value="">目前找不到相符的 commerce SKU</option>';document.getElementById('pc-bind-save').disabled=!candidates.length;document.getElementById('pc-bind-modal').classList.add('show')}
   async function saveBinding(){if(!bindingEditing)return;const skuId=document.getElementById('pc-bind-sku').value;if(!skuId)return alert('請明確選擇列印用 SKU');try{await json('/api/admin/print/binding',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({order_id:bindingEditing.order_id,sku_id:skuId})});document.getElementById('pc-bind-modal').classList.remove('show');await load(true)}catch(e){alert(e.message)}}
   window.BenfuwanPrintCenter={openOrder(orderId){exactOrderId=String(orderId||'');triage='all';query='';const search=document.getElementById('pc-search');if(search)search.value='';const nav=document.querySelector('.nav button[data-view="print-center"]');if(nav)nav.click();else load(true)}};

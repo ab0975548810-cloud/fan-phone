@@ -120,3 +120,61 @@ with psycopg.connect(DSN) as db:
     assert db.execute('select count(*) from public.print_jobs where order_id=%s', (child,)).fetchone() == (1,)
 print('POSTGRES_ADMIN_PRINT_SUMMARIES_AND_HISTORY_OK')
 app.SUPABASE.pool.close()
+
+
+# Real PostgreSQL persistence for upload-based manual attempts; no live vendor.
+from unittest.mock import patch
+from types import SimpleNamespace
+from uploaded_reprint import prepare_job, sha
+
+upload_parent = 'UPLOAD-PG-' + uuid4().hex
+upload_source = uuid4()
+upload_bytes, original_bytes = b'isolated verified new PNG', b'isolated original PNG'
+with psycopg.connect(DSN) as db:
+    db.execute("""insert into public.orders
+        (id,customer_name,payment_method,model_id,model_name,style_id,style_name,unit_price,quantity,
+         total,status,print_path,created_at_unix) values (%s,'QA','cash','m','phone','s','film',
+         490,1,490,'已完成','upload-fixture-v1.png',0)""", (upload_parent,))
+    db.execute("""insert into public.print_jobs
+        (id,order_id,attempt_no,sku_id,artwork_path,artwork_sha256,artwork_token_nonce,profile_complete,
+         width_mm,height_mm,left_mm,top_mm,angle,copies,channel,spot_color,state)
+        values (%s,%s,1,'fixture','upload-fixture-v1.png',%s,'nonce',true,61.5,37.5,71,30,0,1,'1','','COMPLETED')""",
+        (upload_source,upload_parent,sha(original_bytes)))
+
+upload_order = dict(id=upload_parent,print_path="upload-fixture-v1.png")
+upload_original = dict(id=str(upload_source), sku_id="fixture",artwork_sha256=sha(original_bytes),
+                       width_mm=61.5,height_mm=37.5,left_mm=71,top_mm=30,angle=0)
+upload_profile = dict(width_mm=62.1,height_mm=38.1,left_mm=70.7,top_mm=29.7,angle=0)
+upload_adapter = PostgresData(DSN)
+upload_ctx = SimpleNamespace(SUPABASE=upload_adapter)
+
+def stage(pixels_hash):
+    return prepare_job(upload_ctx,upload_order,upload_original,upload_profile,upload_bytes,
+                       {"pixelHash":pixels_hash},"qa")
+
+with patch("order_designs.persist_asset",return_value="upload-fixture-v2.png") as save_png:
+    with ThreadPoolExecutor(2) as executor:
+        ua,ub = executor.map(stage, [sha(upload_bytes)]*2)
+    assert ua == ub and save_png.call_count == 1
+    try:
+        stage("different transparent artwork")
+        raise AssertionError("must block second distinct upload while first is active")
+    except ValueError:
+        pass
+    assert save_png.call_count == 1
+
+with psycopg.connect(DSN) as db:
+    assert db.execute("SELECT total,status,print_path FROM public.orders WHERE id=%s",(upload_parent,)).fetchone() == (
+        490,"已完成","upload-fixture-v1.png")
+    assert db.execute("SELECT count(*) FROM public.orders WHERE remake_source_id=%s",(upload_parent,)).fetchone()==(0,)
+    assert db.execute("""SELECT attempt_no,artwork_path,width_mm::float8,height_mm::float8,copies,manual_independent,state
+                         FROM public.print_jobs WHERE order_id=%s ORDER BY attempt_no""",(upload_parent,)).fetchall()==[
+        (1,"upload-fixture-v1.png",61.5,37.5,1,False,"COMPLETED"),
+        (2,"upload-fixture-v2.png",62.1,38.1,1,True,"PREPARED")]
+    claim = upload_adapter.rpc("claim_manual_reprint_send_if_safe",{
+        "p_job_id":ua[0]["id"], "p_artwork_token_nonce":"upload-claim",
+        "p_artwork_token_expires_at":"2099-01-01T00:00:00Z","p_device_id":"fixture"}).execute().data
+    assert claim["ok"] and claim["job"]["state"]=="SENDING" and not claim["job"]["vendor_taskid"]
+
+upload_adapter.pool.close()
+print("POSTGRES_UPLOADED_REPRINT_ATOMIC_AND_IDEMPOTENT_OK")
