@@ -82,6 +82,94 @@ class EditableTests(unittest.TestCase):
             fields[key] = (io.BytesIO(base64.b64decode(request[key].split(',', 1)[1])), key + '.png')
         return fields
 
+    def test_r2_preparation_batches_preserve_each_original_and_gate_cutover(self):
+        import checkout_preparation
+        import threading
+        import time
+        from collections import Counter
+
+        layers = []
+        expected = []
+        for i in range(12):
+            bg, text = copy.deepcopy(self.draft['objects'])
+            key = f'fixture-instance-{i}'
+            bg['editableStickerInstanceId'] = text['editableStickerInstanceId'] = key
+            source = Image.open(io.BytesIO(image())).convert('RGBA')
+            source.putpixel((0, 0), (20, 15, i % 11, 255))
+            buf = io.BytesIO()
+            source.save(buf, 'PNG')
+            raw = buf.getvalue()
+            bg['src'] = 'data:image/png;base64,' + base64.b64encode(raw).decode()
+            layers.extend((bg, text))
+            expected.append(raw)
+        setup = self.upload(dict(self.draft, objects=layers, orderDesignVersion=1))
+        payload = self.body(setup)
+        original_read, original_write = design_sources.read, app.upload_private_bytes
+        mutex = threading.Lock()
+        counts, peaks, active, paths = Counter(), Counter(), Counter(), Counter()
+
+        def delay(kind, action, *args):
+            with mutex:
+                active[kind] += 1
+                peaks[kind] = max(peaks[kind], active[kind])
+                counts[kind] += 1
+            try:
+                time.sleep(.035)
+                return action(*args)
+            finally:
+                with mutex:
+                    active[kind] -= 1
+
+        def read_fixture(module, path):
+            return delay('read', original_read, module, path)
+
+        def write_fixture(path, raw, mime='image/png'):
+            if '/sources/' in path and not path.endswith(('print-mask.png', 'preview-mask.png')):
+                with mutex:
+                    paths[path] += 1
+                return delay('write', original_write, path, raw, mime)
+            return original_write(path, raw, mime)
+
+        before = app.commerce.read()
+        with mock.patch.object(editable, 'public_image', return_value=mask()), \
+             mock.patch.object(checkout_preparation, 'uses_r2', return_value=True), \
+             mock.patch.object(checkout_preparation, 'r2_client') as client, \
+             mock.patch.object(design_sources, 'read', side_effect=read_fixture), \
+             mock.patch.object(app, 'upload_private_bytes', side_effect=write_fixture):
+            response = self.client.post('/api/checkout-preparation', data=self.binary_body(payload))
+        self.assertEqual(response.status_code, 200, response.json)
+        client.assert_called_once_with()
+        self.assertEqual(counts, {'read': 12, 'write': 11})
+        self.assertEqual(peaks, {'read': 3, 'write': 3})
+        self.assertTrue(all(n == 1 for n in paths.values()))
+        claims = checkout_preparation.signer(app).loads(response.json['ticket'])
+        actual = [original_read(app, node['src']) for node in editable.nodes(claims['design'])
+                  if node['type'] == 'image']
+        self.assertEqual(actual, expected)
+        self.assertEqual(app.commerce.read(), before)
+        self.assertEqual(self.fixture.fake.calls, [])
+
+    def test_corrupt_parallel_batch_promotes_nothing(self):
+        from types import SimpleNamespace
+        raw = image()
+        claim = {'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest(),
+                 'width': 512, 'height': 256, 'expires': 123, 'id': 'a'*32}
+        claims = {'good': claim, 'corrupt': dict(claim, id='b'*32)}
+        target = SimpleNamespace(USE_SUPABASE=False, upload_private_bytes=mock.Mock())
+        promoted = []
+        with mock.patch.object(design_sources, 'read', side_effect=lambda _, path:
+                               raw if 'a'*32 in path else b'corrupt'):
+            with self.assertRaisesRegex(ValueError, '原始素材驗證失敗'):
+                editable._snapshot_sources(target, {}, 'fixture', claims, promoted, True)
+        target.upload_private_bytes.assert_not_called()
+        self.assertEqual(promoted, [])
+
+    def test_snapshot_batch_size_is_bounded(self):
+        unit = 1024 * 1024
+        items = [(str(i), {'bytes': n * unit}) for i, n in enumerate([2, 3, 6, 24, 1, 1, 1, 1])]
+        self.assertEqual([len(batch) for batch in editable._source_batches(items, True)], [3, 1, 3, 1])
+        self.assertEqual([len(batch) for batch in editable._source_batches(items, False)], [1] * 8)
+
     def test_binary_checkout_preserves_png_and_creates_only_one_order(self):
         before = app.commerce.read()
         payload = self.body(self.upload(dict(self.draft, orderDesignVersion=1)))
