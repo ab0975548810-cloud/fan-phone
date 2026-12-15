@@ -209,7 +209,7 @@
     const printMessage=printMessages.get(o.order_id)||'';
     const printLabel=!summary?'列印狀態暫時無法確認，請前往列印中心查核':job?`最新送印狀態 · ${e(versionLabel(job))} · ${e(job.state_label||printState)} · 第 ${Number(job.attempt_no||1)} 次${job.vendor_taskid?` · 瑞印 ${e(job.vendor_taskid)}`:''}`:'尚未建立列印任務';
     const previewUrl=remake?(o.mockup_url||production?.preview_url):(production?.preview_url||o.mockup_url);
-    const preview=`<a href="${e(production?.production_url||previewUrl)}" target="_blank" rel="noopener"><img class="bf-order-thumb" loading="lazy" decoding="async" src="${e(previewUrl)}" alt="${production?`V${Number(production.version)} 生產圖`:'原訂單預覽'}" onerror="this.style.opacity=.15"></a>`;
+    const preview=`<a href="${e(remake?previewUrl:(production?.production_url||previewUrl))}" target="_blank" rel="noopener"><img class="bf-order-thumb" loading="lazy" decoding="async" src="${e(previewUrl)}" alt="${remake?'修改後預覽':production?`V${Number(production.version)} 生產圖`:'原訂單預覽'}" onerror="this.style.opacity=.15"></a>`;
     return `<article class="bf-order-card${isVoid?' void':''}">
       <div>${previewUrl?preview:'<div class="bf-order-thumb empty">無預覽</div>'}</div>
       <div>
