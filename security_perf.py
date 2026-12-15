@@ -251,7 +251,10 @@ def install(app_module):
                 parts = path.strip('/').split('/')
                 if len(parts) == 5:
                     order_id = parts[3]
-                    if order_id and all(ch.isalnum() or ch == '-' for ch in order_id):
+                    # Remakes store their revised thumbnail at the child order's
+                    # recorded mockup_path, not the legacy fixed preview key.
+                    if (order_id and not order_id.startswith('MK-')
+                            and all(ch.isalnum() or ch == '-' for ch in order_id)):
                         try:
                             url = _preview_url(app_module, order_id)
                             if url:

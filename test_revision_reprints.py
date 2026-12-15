@@ -152,6 +152,33 @@ class RevisionReprintTests(unittest.TestCase):
         self.assertEqual(app.commerce.read(),finance)
         self.assertEqual([path for path,_ in self.fx.fixture.fake.calls],[receive,receive])
 
+    def test_r2_remake_preview_reads_saved_child_image_not_legacy_key(self):
+        child = 'MK-fixture-child'
+        url = f'/api/admin/order_file/{child}/preview'
+        row = {'remake_source_id': 'parent', 'print_path': 'revisions/print.png',
+               'mockup_path': 'revisions/updated-preview.png'}
+        revised_preview = fixtures.fx.image()
+        with mock.patch.object(app, 'USE_SUPABASE', True), \
+                mock.patch.object(app.commerce.store, 'order', return_value=row) as order_lookup, \
+                mock.patch.object(app, '_supabase_signed_url', return_value='https://fixture.invalid/legacy.png') as legacy, \
+                mock.patch('design_sources.read', return_value=revised_preview) as read:
+            response = app.app.test_client().get(url)
+            self.assertEqual(response.status_code, 401)
+            order_lookup.assert_not_called()
+            read.assert_not_called()
+            response = self.client.get(url)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.data, revised_preview)
+            self.assertEqual(response.mimetype, 'image/png')
+            self.assertIn('private', response.headers['Cache-Control'])
+            self.assertIn('no-store', response.headers['Cache-Control'])
+            order_lookup.assert_called_once_with(child)
+            read.assert_called_once_with(app, row['mockup_path'])
+            legacy.assert_not_called()
+            ordinary = self.client.get('/api/admin/order_file/fan-ordinary-preview-fixture/preview')
+            self.assertEqual(ordinary.status_code, 302)
+            legacy.assert_called_once_with('orders/fan-ordinary-preview-fixture/preview.png', 300)
+
     def test_finish_retries_definitive_failure_on_the_same_job(self):
         order,source=self.prepare()
         saved=self.revised(order)

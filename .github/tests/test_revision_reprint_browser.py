@@ -130,7 +130,9 @@ def run():
                     card=page.locator('.bf-order-card').filter(has_text=child)
                     card.get_by_text('重製訂單',exact=True).wait_for()
                     assert order in card.inner_text()
-                    assert card.locator('img').get_attribute('src').endswith(f'/order_file/{child}/preview')
+                    child_preview = f'/api/admin/order_file/{child}/preview'
+                    assert card.get_by_role('link', name='修改後預覽').get_attribute('href') == child_preview
+                    assert card.get_by_alt_text('修改後預覽').get_attribute('src') == child_preview
                     assert card.locator('img').evaluate('async image=>{await image.decode();return image.naturalWidth>0}')
                     assert not page.get_by_text('最近送印的修改訂單',exact=True).count()
                     evidence=os.environ.get('REMAKE_EVIDENCE_DIR')
@@ -140,6 +142,8 @@ def run():
                     preview=page.request.get(base+f'/api/admin/order_file/{child}/preview')
                     print_file=page.request.get(base+f'/api/admin/order_file/{child}/print')
                     assert preview.ok and print_file.ok and preview.body()!=print_file.body()
+                    assert preview.body() == (Path(app.SAVE_DIR)/children[0]['mockup_path']).read_bytes()
+                    assert preview.body() != (Path(app.SAVE_DIR)/original['mockup_path']).read_bytes()
                     with Image.open(io.BytesIO(print_file.body())) as im:
                         assert abs(im.info['dpi'][0]-720)<.1
                     page.goto(base+'/admin/order-design/'+child)
