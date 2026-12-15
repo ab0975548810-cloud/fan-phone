@@ -342,9 +342,63 @@ def run():
                     admin=browser.new_context()
                     admin.add_cookies([{'name':c.key,'value':c.value,'url':origin} for c in fx.client._cookies.values()])
                     ap=admin.new_page()
+                    # Capture source selection even when the final crop is a canvas.
+                    def trace_reedit_clip(route):
+                        probe="""window.__filmClipSources=[];
+                        const testMask=window.BenfuwanPrintMask;
+                        window.BenfuwanPrintMask={...testMask,ensureClip(...args){
+                          window.__filmClipSources.push(new URL(args[1],location.href).pathname);
+                          return testMask.ensureClip(...args);
+                        }};
+                        """
+                        script=(ROOT/'static/front-order-design-v1.js').read_text(encoding='utf-8')
+                        route.fulfill(status=200,content_type='text/javascript',body=probe+script)
+                    ap.route('**/static/front-order-design-v1.js?*',trace_reedit_clip)
                     ap.goto(origin+'/admin/order-design/'+order_id,wait_until='domcontentloaded')
                     ap.locator('#order-design-save:enabled').wait_for(timeout=20000)
                     assert ap.evaluate("() => ctx.filmFrame.bleed===.3 && !!document.querySelector('#print-area-guide')?.naturalWidth")
+                    # The die-line can be visible even when the actual artwork is blank.
+                    # Verify that this restored canvas uses the production alpha and
+                    # already paints the archived landmark before an edit or save.
+                    restored_pixel_probe="""() => {
+                        const clip=canvas.clipPath;
+                        const landmark=canvas.getObjects().find(o=>o.type==='rect' && o.fill==='#22ab5b');
+                        if(!clip || !landmark) return null;
+                        const center=fabric.util.transformPoint(landmark.getCenterPoint(),canvas.viewportTransform);
+                        const retina=canvas.getRetinaScaling(),el=canvas.lowerCanvasEl;
+                        canvas.renderAll();
+                        return {clips:window.__filmClipSources,
+                                print:new URL(ctx.printLineUrl,location.href).pathname,
+                                preview:new URL(ctx.maskUrl,location.href).pathname,
+                                rgba:Array.from(el.getContext('2d').getImageData(
+                                  Math.round(center.x*retina),Math.round(center.y*retina),1,1).data)};
+                    }"""
+                    restored_pixel=ap.evaluate(restored_pixel_probe)
+                    assert restored_pixel['print'] != restored_pixel['preview'], restored_pixel
+                    assert len(restored_pixel['clips'])>=2 and set(restored_pixel['clips'])=={restored_pixel['preview']}, restored_pixel
+                    assert restored_pixel['rgba'] == [34,171,91,255], restored_pixel
+
+                    # Exercise the Edge variant with the same archived objects but
+                    # distinct preview/print sources. Only the fixture transport
+                    # is adjusted; the backend and original order aren't edited.
+                    edge=admin.new_page()
+                    edge.route('**/static/front-order-design-v1.js?*',trace_reedit_clip)
+                    def edge_open(route):
+                        upstream=route.fetch()
+                        payload=upstream.json()
+                        frame=payload['design']['production']['filmFrame']
+                        frame['version']='physical-film-edge-v1'
+                        frame.pop('sources',None)
+                        route.fulfill(response=upstream,json=payload)
+                    edge.route('**/api/admin/order-design/*/open',edge_open)
+                    edge.goto(origin+'/admin/order-design/'+order_id,wait_until='domcontentloaded')
+                    edge.locator('#order-design-save:enabled').wait_for(timeout=20000)
+                    sample=edge.evaluate(restored_pixel_probe)
+                    assert sample is not None, 'archived landmark or active mask missing'
+                    assert sample['print'] != sample['preview'], sample
+                    assert len(sample['clips'])>=2 and set(sample['clips'])=={sample['print']}, sample
+                    assert sample['rgba']==[34,171,91,255], sample
+                    edge.close()
                     ap.evaluate("() => {setCanvasBackground('#ce5183');recordHistory(true);closeSheets();}")
                     with ap.expect_response(lambda response:response.url.endswith('/save')) as pending:
                         ap.locator('#order-design-save').click()

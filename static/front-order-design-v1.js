@@ -167,7 +167,8 @@
       restoringHistory=true;
       canvas.setDimensions(d.logicalCanvas);
       const editor=canvas;
-      const clip=BenfuwanPrintMask.ensureClip(editor,BenfuwanPrintMask.usesRegisteredFilm(ctx.filmFrame)?ctx.maskUrl:ctx.printLineUrl,false,ctx.filmFrame);
+      const clipUrl=BenfuwanPrintMask.usesRegisteredFilm(ctx.filmFrame)?ctx.maskUrl:ctx.printLineUrl;
+      const clip=BenfuwanPrintMask.ensureClip(editor,clipUrl,false,ctx.filmFrame);
       const objects=d.objects.concat(d.emptyTemplateSlots||[],d.editorGuides||[]);
       // Fabric already loads and decodes the assets. Check nested groups and
       // clip paths too, since Fabric may silently drop an undecodable child.
@@ -184,7 +185,7 @@
       if(d.layer_contract_version){const state=structuredClone(d.editorState);restoreSources(state.initial,state.sourceAssets);canvas.layer_contract_version=d.layer_contract_version;canvas.templateState=BenfuwanMultilayer.freeze(state);}
       rehydrateCanvas();await core().textFonts(canvas);await core().rehydrate(canvas);
       // loadFromJSON clears the Canvas clip; reapply the already decoded guide.
-      await BenfuwanPrintMask.ensureClip(canvas,ctx.filmFrame?ctx.maskUrl:ctx.printLineUrl,false,ctx.filmFrame);
+      await BenfuwanPrintMask.ensureClip(editor,clipUrl,false,ctx.filmFrame);
       restoringHistory=false;historyStack=[];historyIndex=-1;recordHistory(true);renderLayerList();canvas.renderAll();
       window.BenfuwanEditorAccess?.fitCanvas?.();
       ready=true;finish.disabled=false;document.getElementById('order-design-save').disabled=false;
