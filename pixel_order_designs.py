@@ -493,6 +493,8 @@ def install(app, store, admin, actor, signer):
     @app.app.route(revision_root+'/finish',methods=['POST'])
     @admin
     def finish_revision(order_id):
+        from time import perf_counter
+        started = perf_counter()
         from pixel_print_store import authorize
         from print_center import PrintError
         from remanufacture_orders import create, enabled, identity
@@ -506,6 +508,7 @@ def install(app, store, admin, actor, signer):
         # Once created, a lost response or a vendor timeout resumes the
         # immutable child even if someone has since saved another parent draft.
         child = app.commerce.store.order(candidate_id)
+        verified = perf_counter()
         if child and not remake:
             raise ValueError('此版本已有重製訂單，請查看訂單後台的派送紀錄')
         if child and child.get('remake_source_id') == order_id and child.get('remake_source_hash') == data['hash']:
@@ -513,6 +516,7 @@ def install(app, store, admin, actor, signer):
             job = next((row for row in jobs if row['attempt_no'] == 1), None)
         else:
             revision = print_version(order_id, data)
+            verified = perf_counter()
             if remake:
                 job = create(app, order_id, revision, actor())
             else:
@@ -520,6 +524,7 @@ def install(app, store, admin, actor, signer):
         if not job:
             return app.no_cache_json({'status':'error','code':'REVISION_PRINT_BLOCKED',
                 'msg':'此版本已送印、已變更，或缺少可核對的列印資料，請查看版本與送印紀錄'}, 409)
+        prepared = perf_counter()
         key = child_id or revision_request_key(order_id, revision)
         try:
             job = submit_revision(app.print_center, job, key)
@@ -530,6 +535,10 @@ def install(app, store, admin, actor, signer):
             if exc.code == 'RECONCILE_REQUIRED':
                 message += '。請再按「完成」查核原任務'
             return app.no_cache_json({'status':'error','msg':message,'code':exc.code,'orderId':child_id}, exc.status)
+        ended = perf_counter()
+        if ended-started>=1:
+            app.app.logger.warning('revision_finish_ms verification=%d prepare=%d submit=%d total=%d',
+                (verified-started)*1000, (prepared-verified)*1000, (ended-prepared)*1000, (ended-started)*1000)
         return app.no_cache_json({'status':'success','version':data['version'],'jobId':job['id'],
             **({'orderId':child_id} if child_id else {}),
             'state':job['state'],'vendorTaskId':str(job['vendor_taskid'])})

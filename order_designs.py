@@ -201,6 +201,16 @@ def asset_paths(design):
 _RESTORE_ARCHIVE_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix='order-archive')
 
 
+def archive_io(app, operation, items):
+    """Use the same bounded pool for archive reads and copies across requests."""
+    if not app.USE_SUPABASE or not uses_r2() or len(items) < 2:
+        return list(map(operation, items))
+    r2_client()  # Initialize the shared S3 client in the request worker.
+    futures = [_RESTORE_ARCHIVE_POOL.submit(operation, item) for item in items]
+    wait(futures)  # Join every active storage operation even on failure.
+    return [future.result() for future in futures]
+
+
 def archive(app, order):
     design = copy.deepcopy(order.get('design_json'))
     try:check_restore(design)
@@ -222,13 +232,7 @@ def archive(app, order):
         except (FileNotFoundError, OSError) as exc:
             raise ValueError('原始圖片素材已不存在，無法完整恢復') from exc
 
-    if app.USE_SUPABASE and uses_r2() and len(paths) > 1:
-        r2_client()  # Initialize the shared S3 client in the request worker.
-        copies = [_RESTORE_ARCHIVE_POOL.submit(save_source, path) for path in sorted(paths)]
-        wait(copies)
-        mapping = dict(copy.result() for copy in copies)
-    else:
-        mapping = dict(save_source(path) for path in paths)
+    mapping = dict(archive_io(app, save_source, sorted(paths)))
     def replace(value):
         if isinstance(value,str):return mapping.get(value,value)
         if isinstance(value,list):return [replace(v) for v in value]
@@ -484,24 +488,52 @@ def install(app):
         if not isinstance(empty,list) or len(empty)>100 or any(not isinstance(o,dict) or o.get('role')!='slot-guide' or not o.get('templateLayerId') for o in empty):raise ValueError('空照片框資料無效')
         for key in ('modelId','styleId','logicalCanvas','fontHashes','layer_contract_version','orderDesignVersion'):
             if design.get(key)!=base.get(key):raise ValueError('禁止修改原訂單型號、畫布或字型契約')
-        total=0;pixels=0;seen={}
+        from time import perf_counter
+        from editable_stickers import MAX_SOURCE_PIXELS, _source_batches
+        started=perf_counter()
+        pixels=0;claims={};items=[]
         for o in nodes(design):
             if o['type']!='image':continue
-            token=o.get('sourceRef');c=receipt(app,token,design.get('sourceCheckout'))
+            token=o.get('sourceRef')
+            if not isinstance(token,str):raise ValueError('原始素材引用無效')
+            c=claims.get(token)
+            if c is None:
+                c=receipt(app,token,design.get('sourceCheckout'))
+                claims[token]=c
+                pixels+=c['width']*c['height']
+                if pixels>MAX_SOURCE_PIXELS:raise ValueError('原始素材總像素過多')
             size=o.get('sourceSize') or {'width':o.get('width'),'height':o.get('height')}
             if o.get('sourceSha256')!=c['sha256'] or (size.get('width'),size.get('height'))!=(c['width'],c['height']):raise ValueError('素材尺寸或雜湊不一致')
             for key,extent,limit in (('cropX','width',c['width']),('cropY','height',c['height'])):
                 start=o.get(key,0)
                 if not isinstance(start,(int,float)) or start<0 or o[extent]<=0 or start+o[extent]>limit+.001:raise ValueError('圖片裁切超出原始素材')
-            if token not in seen:
-                pixels+=c['width']*c['height']
-                from editable_stickers import MAX_SOURCE_PIXELS
-                if pixels>MAX_SOURCE_PIXELS:raise ValueError('原始素材總像素過多')
-                raw=read(app,stored_path(app,c));total+=len(raw)
-                if total>70*1024*1024:raise ValueError('原始素材總容量過大')
-                if hashlib.sha256(raw).hexdigest()!=c['sha256'] or image_bytes(raw)!=(c['width'],c['height']):raise ValueError('素材驗證失敗')
-                seen[token]=persist_asset(app,order_id,raw)
+            items.append((o,token))
+        total=0;seen={};by_hash={}
+        def verify(entry):
+            token,c=entry
+            raw=read(app,stored_path(app,c))
+            if len(raw)!=c['bytes'] or hashlib.sha256(raw).hexdigest()!=c['sha256'] or image_bytes(raw)!=(c['width'],c['height']):
+                raise ValueError('素材驗證失敗')
+            return token,raw
+        def persist(entry):
+            digest_key,raw=entry
+            return digest_key,persist_asset(app,order_id,raw)
+        for batch in _source_batches(claims.items(), app.USE_SUPABASE and uses_r2()):
+            verified=archive_io(app,verify,batch)
+            total+=sum(len(raw) for _,raw in verified)
+            if total>70*1024*1024:raise ValueError('原始素材總容量過大')
+            writes={}
+            for token,raw in verified:
+                digest_key=claims[token]['sha256']
+                if digest_key not in by_hash:
+                    writes.setdefault(digest_key,raw)
+            by_hash.update(archive_io(app,persist,list(writes.items())))
+            for token,_raw in verified:
+                seen[token]=by_hash[claims[token]['sha256']]
+            del writes, verified, raw, _raw
+        for o,token in items:
             o['src']=seen[token];o.pop('sourceRef',None);o.pop('publicSrc',None)
+        archived=perf_counter()
         protect_layers(base,design)
         for key in ('production','editorContext','editorState','templateBinding','remakeNotice','legacyRecovery'):
             if key in base:design[key]=copy.deepcopy(base[key])
@@ -516,7 +548,12 @@ def install(app):
         if previous:
             if 'revisionPrint' in previous['document']:design['revisionPrint']=copy.deepcopy(previous['document']['revisionPrint'])
         else:design['revisionPrint']=prepare(app,order_id,rows[0]['document'],design)
+        proved=perf_counter()
         result=store.append(order_id,claim['version'],design,actor(),claim['id'])
+        ended=perf_counter()
+        if ended-started>=1:
+            app.app.logger.warning('revision_save_ms sources=%d archive=%d proof=%d total=%d',
+                len(claims), (archived-started)*1000, (proved-archived)*1000, (ended-started)*1000)
         if not result['ok']:return app.no_cache_json({'status':'error','msg':'另一位店員已保存新版，或此工作副本已提交不同內容。請重新開啟後再編輯；你的畫布仍保留。'},409)
         next_work=signer.dumps({'order':order_id,'version':result['version'],'actor':actor(),'id':uuid.uuid4().hex})
         return app.no_cache_json({'status':'success','version':result['version'],'hash':digest(design),'work':next_work,'msg':'已另存設計草稿；原生產圖與列印任務未變更'})
