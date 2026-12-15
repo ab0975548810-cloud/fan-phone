@@ -18,6 +18,45 @@ class RevisionReprintTests(unittest.TestCase):
         self.fx.draft['objects'][1]['styles']=[]  # Fabric toObject() representation.
         self.client=self.fx.client
 
+    def test_remake_r2_copies_are_bounded_and_reuse_exact_bytes(self):
+        import threading
+        import time
+        from types import SimpleNamespace
+        from remanufacture_orders import _copy_layer_assets
+        sources={f'private/file-{i}.png': bytes([i])*40 for i in range(1,8)}
+        keys=list(sources)
+        document={'objects':[{'type':'image','src':p} for p in keys[2:]],
+                  'production':{'maskPath':keys[0]}, 'editorContext':{'previewPath':keys[1]}}
+        original=copy.deepcopy(document)
+        fake=SimpleNamespace(USE_SUPABASE=True)
+        lock=threading.Lock()
+        gate=threading.Barrier(3)
+        active=maximum=reads=0
+        writes={}
+        def read(_app,path):
+            nonlocal active,maximum,reads
+            with lock:
+                active+=1;maximum=max(maximum,active);reads+=1;first=reads<=3
+            if first:gate.wait(timeout=5)
+            time.sleep(.01)
+            with lock:active-=1
+            return sources[path]
+        def persist(_app,child,raw):
+            key=f'{child}/{sha(raw)}.png'
+            with lock:writes[key]=raw
+            return key
+        with mock.patch('order_designs.uses_r2',return_value=True), \
+                mock.patch('order_designs.r2_client') as init, \
+                mock.patch('remanufacture_orders.read',side_effect=read), \
+                mock.patch('remanufacture_orders.persist_asset',side_effect=persist):
+            result=_copy_layer_assets(fake,'child',document)
+        self.assertEqual((maximum,reads),(3,len(sources)))
+        init.assert_called_once_with()
+        self.assertEqual(document,original)
+        self.assertEqual(writes[result['production']['maskPath']],sources[keys[0]])
+        self.assertEqual(writes[result['editorContext']['previewPath']],sources[keys[1]])
+        self.assertEqual([writes[o['src']] for o in result['objects']],[sources[k] for k in keys[2:]])
+
     def prepare(self, product='phone_case'):
         shop=app.cloud_get_json('shop_data',app.DATA_FILE,app.DEFAULT_SHOP_DATA)
         model=shop['models'][0];model['product_type']=product;model['direct_style_id']=self.fx.style;shop['styles'][0]['product_type']=product

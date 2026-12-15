@@ -5,7 +5,7 @@ import time
 import uuid
 
 from design_sources import read
-from order_designs import asset_paths, digest, persist_asset
+from order_designs import archive_io, asset_paths, digest, persist_asset
 from pixel_order_designs import FIELDS, artwork_document
 from print_store import utcnow
 
@@ -22,7 +22,9 @@ def _copy_layer_assets(app, child_id, document):
     if document.get("mode") == "pixel-v1":
         # Keep the exact V1 pixels, extraction masks and original alpha contract.
         return document
-    paths = {path: persist_asset(app, child_id, read(app, path)) for path in asset_paths(document)}
+    def copy(path):
+        return path, persist_asset(app, child_id, read(app, path))
+    paths = dict(archive_io(app, copy, sorted(asset_paths(document))))
 
     def replace(value):
         if isinstance(value, str):
