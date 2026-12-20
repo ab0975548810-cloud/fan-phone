@@ -29,30 +29,35 @@
       <img alt="原訂單預覽" hidden><p role="status">正在恢復最新版的可編輯圖層…</p>
     </section>`;
     document.querySelector('.loading').outerHTML=quickShell;
-    const controller=new AbortController();
-    let active=true, url=null;
+    let active=true;
+    // The authenticated endpoint may redirect to a short-lived R2 URL.
+    // Native image loading follows it under img-src; a fetch is blocked by
+    // connect-src 'self'. Never use this read-only image in the editor canvas.
+    const img=document.createElement('img');
+    img.alt='原訂單預覽';
+    img.hidden=true;
+    img.referrerPolicy='no-referrer';
+    const reveal=()=>{
+      const shell=img.closest('#bf-quick-editor');
+      if(!active||!shell||!img.naturalWidth)return;
+      img.hidden=false;
+      shell.querySelector('[role=status]').textContent='原訂單預覽。正在恢復最新版圖層…';
+    };
+    img.addEventListener('load',reveal);
     const open=fetch('/api/admin/order-design/'+editorOrder+'/open',{
       method:'POST',credentials:'same-origin',cache:'no-store',
       headers:{'Content-Type':'application/json','X-Order-Design':'1'},body:'{}'
     }).catch(()=>null);
-    const preview=fetch('/api/admin/order_file/'+editorOrder+'/preview',{
-      credentials:'same-origin',cache:'no-store',signal:controller.signal
-    }).then(async r=>{
-      if(!r.ok||!/^image\/(png|jpeg|webp)(?:;|$)/i.test(r.headers.get('content-type')||''))return null;
-      const blob=await r.blob();
-      if(!active||!blob.size||blob.size>12*1024*1024)return null;
-      url=URL.createObjectURL(blob);return url;
-    }).catch(()=>null);
     window.__bfOrderDesignQuick={
       open,
-      mount(){preview.then(src=>{
-        const shell=document.getElementById('bf-quick-editor'),img=shell?.querySelector('img');
-        if(active&&img&&src){
-          img.src=src;img.hidden=false;
-          shell.querySelector('[role=status]').textContent='原訂單預覽。正在恢復最新版圖層…';
-        }
-      });},
-      done(){active=false;controller.abort();if(url)URL.revokeObjectURL(url);
+      mount(){
+        if(!active)return;
+        const slot=document.querySelector('#bf-quick-editor img');
+        if(slot&&slot!==img)slot.replaceWith(img);
+        if(!img.hasAttribute('src'))img.src='/api/admin/order_file/'+editorOrder+'/preview';
+        reveal();
+      },
+      done(){active=false;img.removeAttribute('src');
         document.getElementById('bf-quick-editor')?.remove();}
     };
     window.__bfOrderDesignQuick.mount();
