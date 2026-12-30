@@ -378,7 +378,7 @@ def delete_private_path(path):
         return False
 
 
-def decode_png_data_url(value, max_bytes=10 * 1024 * 1024):
+def decode_png_data_url(value, max_bytes=36 * 1024 * 1024):
     prefix = 'data:image/png;base64,'
     if not isinstance(value, str) or not value.startswith(prefix):
         raise ValueError('圖片資料格式錯誤')
@@ -387,7 +387,7 @@ def decode_png_data_url(value, max_bytes=10 * 1024 * 1024):
     except Exception:
         raise ValueError('圖片 Base64 無法解析')
     if len(raw) > max_bytes:
-        raise ValueError('圖片超過 10MB')
+        raise ValueError(f'圖片超過 {max_bytes // (1024 * 1024)} MB')
     if not raw.startswith(b'\x89PNG\r\n\x1a\n'):
         raise ValueError('圖片不是有效 PNG')
     return raw

@@ -9,13 +9,15 @@ from concurrent.futures import ThreadPoolExecutor
 
 from flask import request
 from itsdangerous import BadSignature, URLSafeSerializer
+from werkzeug.exceptions import RequestEntityTooLarge
+from werkzeug.wsgi import LimitedStream
 
 from design_sources import cleanup_plan, identity, owner, release, schedule_cleanup
 from object_storage import r2_client, uses_r2
 
 TTL = 60 * 60
 _SLOTS = threading.BoundedSemaphore(2)
-_PNG_LIMIT = 10 * 1024 * 1024
+_CHECKOUT_LIMIT = 36 * 1024 * 1024
 _METADATA_LIMIT = 6 * 1024 * 1024  # allow the legacy Unicode JSON manifest envelope
 
 
@@ -25,12 +27,12 @@ def _read_part(name, limit):
         raise ValueError('購物車缺少必要檔案或檔案重複')
     raw = parts[0].stream.read(limit + 1)
     if len(raw) > limit:
-        raise ValueError('購物車檔案超過容量限制')
+        raise RequestEntityTooLarge()
     return raw
 
 
-def _read_png_part(name):
-    raw = _read_part(name, _PNG_LIMIT)
+def _read_png_part(name, remaining):
+    raw = _read_part(name, remaining)
     if not raw.startswith(b'\x89PNG\r\n\x1a\n'):
         raise ValueError('圖片不是有效 PNG')
     return raw
@@ -107,6 +109,10 @@ def verify_production_png(raw, design):
 
 
 def install(app):
+    def too_large():
+        return app.no_cache_json({'status':'error','code':'CHECKOUT_TOO_LARGE',
+            'msg':'購物車上傳超過限制，設計資料上限 6 MB，檔案與資料合計上限 36 MB'}, 413)
+
     @app.app.route('/api/checkout-preparation', methods=['GET'])
     def checkout_session():
         owner(app)
@@ -121,8 +127,20 @@ def install(app):
         started = time.monotonic()
         binary = request.mimetype == 'multipart/form-data'
         try:
-            data = (json.loads(_read_part('metadata', _METADATA_LIMIT).decode('utf-8'))
-                    if binary else request.get_json(silent=True))
+            if binary:
+                if (request.content_length or 0) > _CHECKOUT_LIMIT:
+                    return too_large()
+                if request.content_length is None:
+                    # Chunked uploads must not inherit the 96 MiB admin upload
+                    # allowance. Limit the stream before multipart parsing.
+                    request.stream = LimitedStream(request.stream, _CHECKOUT_LIMIT, is_max=True)
+                metadata = _read_part('metadata', _METADATA_LIMIT)
+                remaining = _CHECKOUT_LIMIT - len(metadata)
+                data = json.loads(metadata.decode('utf-8'))
+            else:
+                data = request.get_json(silent=True)
+        except RequestEntityTooLarge:
+            return too_large()
         except ValueError:
             data = None
         if not isinstance(data, dict):
@@ -150,13 +168,13 @@ def install(app):
             stamp = catalog_stamp(model, style)
             catalog_ready = time.monotonic()
             if binary:
-                print_raw = _read_png_part('print_file')
+                print_raw = _read_png_part('print_file', remaining)
                 if data.get('reuse_print_as_preview') is True:
                     if request.files.getlist('mockup_file'):
                         raise ValueError('預覽檔案格式無效')
                     preview_raw = print_raw
                 else:
-                    preview_raw = _read_png_part('mockup_file')
+                    preview_raw = _read_png_part('mockup_file', remaining - len(print_raw))
             else:
                 print_raw = app.decode_png_data_url(data.get('print_file'))
                 preview_raw = app.decode_png_data_url(data.get('mockup_file'))
@@ -201,6 +219,8 @@ def install(app):
                     ms(archive_ready, images_ready), ms(images_ready, finished), ms(started, finished),
                 )
             return app.no_cache_json({'status':'success','ticket':ticket,'expiresAt':expires})
+        except RequestEntityTooLarge:
+            return too_large()
         except ValueError as exc:
             return app.no_cache_json({'status':'error','msg':str(exc)}, 400)
         except Exception as exc:
