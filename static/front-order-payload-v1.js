@@ -112,11 +112,18 @@
   const revisionKey=item=>item.draftKey&&item.draftRevision?JSON.stringify([item.draftKey,item.draftRevision]):null;
   const fresh=stage=>stage?.expiresAt*1000>Date.now()+15000;
   function isLegacy(item){return Boolean(item?.orderKey&&!item.checkoutMode);}
-  function pngBlob(value){
+  // Match the multipart endpoint. Reserve space for boundaries and headers.
+  const checkoutBudget=36*1024*1024-65536;
+  function pngSize(value){
     const prefix='data:image/png;base64,';
     if(typeof value!=='string'||!value.startsWith(prefix))throw Error('圖片資料格式錯誤');
+    const length=value.length-prefix.length;
+    if(!length||length%4)throw Error('圖片資料格式錯誤');
+    return length/4*3-(value.endsWith('==')?2:value.endsWith('=')?1:0);
+  }
+  function pngBlob(value){
+    const prefix='data:image/png;base64,';
     const encoded=value.slice(prefix.length), parts=[];
-    if(encoded.length>4*Math.ceil(10*1024*1024/3))throw Error('圖片超過 10MB');
     for(let i=0;i<encoded.length;i+=65536){
       const bytes=atob(encoded.slice(i,i+65536)), part=new Uint8Array(bytes.length);
       for(let j=0;j<bytes.length;j++)part[j]=bytes.charCodeAt(j);
@@ -146,8 +153,10 @@
         const order={idempotency_key:entry.key,model_id:item.modelId,style_id:item.styleId,
           design_json:compactDesign(design)};
         const metadata=new Blob([JSON.stringify({...order,reuse_print_as_preview:samePreview})],{type:'application/json'});
+        // Check decoded sizes before allocating either image on mobile.
+        if(metadata.size+pngSize(item.printBase64)+(samePreview?0:pngSize(preview))>checkoutBudget)
+          throw Error('生產圖、預覽圖與設計資料合計超過 36 MB，請減少圖片後再試。原圖未壓縮');
         const print=pngBlob(item.printBase64), mockup=samePreview?null:pngBlob(preview);
-        if(metadata.size+print.size+(mockup?.size||0)+65536>36*1024*1024)throw Error('生產圖與預覽總容量過大，請減少圖片；原圖不會被壓縮');
         const body=new FormData();
         body.append('metadata',metadata,'metadata.json');
         body.append('print_file',print,'print.png');

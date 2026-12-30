@@ -173,6 +173,12 @@ class EditableTests(unittest.TestCase):
     def test_binary_checkout_preserves_png_and_creates_only_one_order(self):
         before = app.commerce.read()
         payload = self.body(self.upload(dict(self.draft, orderDesignVersion=1)))
+        # A high-detail, transparent 720 DPI case can exceed the old per-PNG cap.
+        buf = io.BytesIO()
+        Image.new('RGBA', (2030, 4241), (25, 140, 55, 128)).save(
+            buf, 'PNG', dpi=(720, 720), compress_level=0)
+        self.assertGreater(buf.tell(), 32 * 1024 * 1024)
+        payload['print_file'] = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode()
         payload['mockup_file'] = 'data:image/png;base64,' + base64.b64encode(image(128, 80)).decode()
         with mock.patch.object(editable, 'public_image', return_value=mask()):
             result = self.client.post('/api/checkout-preparation', data=self.binary_body(payload))
@@ -193,6 +199,23 @@ class EditableTests(unittest.TestCase):
         self.assertEqual(len(app.commerce.read()['order_finance']), len(before['order_finance']) + 1)
         self.assertEqual(self.fixture.fake.calls, [])
 
+    def test_binary_checkout_enforces_combined_limit_before_storage(self):
+        import checkout_preparation
+        payload = self.body(self.upload(self.draft))
+        before = app.commerce.read()
+        # Use the same larger app-wide cap as quality_perf_patch.
+        with mock.patch.dict(app.app.config, MAX_CONTENT_LENGTH=96*1024*1024), \
+             mock.patch.object(checkout_preparation, '_CHECKOUT_LIMIT', 1024), \
+             mock.patch.object(app, 'upload_private_bytes') as write:
+            for overrides in ({}, {'CONTENT_LENGTH': '', 'wsgi.input_terminated': True}):
+                response = self.client.post('/api/checkout-preparation',
+                    data=self.binary_body(payload), environ_overrides=overrides)
+                self.assertEqual(response.status_code, 413)
+                self.assertEqual(response.json['code'], 'CHECKOUT_TOO_LARGE')
+        write.assert_not_called()
+        self.assertEqual(app.commerce.read(), before)
+        self.assertEqual(self.fixture.fake.calls, [])
+
     def test_binary_checkout_optional_identical_preview_and_invalid_parts(self):
         from checkout_preparation import signer
         payload = self.body(self.upload(self.draft))
@@ -207,7 +230,8 @@ class EditableTests(unittest.TestCase):
         bad['print_file'] = [(io.BytesIO(b'duplicate'), 'a.png'), (io.BytesIO(b'duplicate'), 'b.png')]
         self.assertEqual(self.client.post('/api/checkout-preparation', data=bad).status_code, 400)
         with mock.patch.object(editable, 'public_image', return_value=mask()):
-            ok = self.client.post('/api/checkout-preparation', data=self.binary_body(payload, same=True))
+            ok = self.client.post('/api/checkout-preparation', data=self.binary_body(payload, same=True),
+                                  environ_overrides={'CONTENT_LENGTH':'', 'wsgi.input_terminated':True})
         self.assertEqual(ok.status_code, 200, ok.json)
         order = signer(app).loads(ok.json['ticket'])['order']
         self.assertEqual(design_sources.read(app, f'orders_{order}_print.png'),
@@ -355,12 +379,12 @@ class EditableTests(unittest.TestCase):
         self.assertEqual(result.json['data']['stickers'],app.DEFAULT_ASSETS['stickers'])
 
     def test_large_photo_uses_receipt_under_production_gates(self):
-        # Incompressible PNG really exceeds 2MB; install production middleware.
-        raw=__import__('os').urandom(1100*1100*4)
-        photo=Image.frombytes('RGBA',(1100,1100),raw);buffer=io.BytesIO();photo.save(buffer,'PNG');raw=buffer.getvalue()
-        self.assertGreater(len(raw),2*1024*1024)
+        # Original photos have their own upload path and receipt.
+        raw=__import__('os').urandom(1700*1700*4)
+        photo=Image.frombytes('RGBA',(1700,1700),raw);buffer=io.BytesIO();photo.save(buffer,'PNG');raw=buffer.getvalue()
+        self.assertGreater(len(raw),10*1024*1024)
         draft=copy.deepcopy(self.draft)
-        draft['objects'].append({'type':'image','src':'data:image/png;base64,'+base64.b64encode(raw).decode(),'width':1100,'height':1100,'left':0,'top':0})
+        draft['objects'].append({'type':'image','src':'data:image/png;base64,'+base64.b64encode(raw).decode(),'width':1700,'height':1700,'left':0,'top':0})
         uploaded=self.upload(draft);body=self.body(uploaded)
         self.assertLess(len(__import__('json').dumps(body)),2000000)
         self.assertNotIn('base64',__import__('json').dumps(uploaded))

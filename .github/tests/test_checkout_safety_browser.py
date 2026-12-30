@@ -3,6 +3,7 @@ import base64
 import copy
 import io
 import os
+import random
 import sys
 import threading
 from pathlib import Path
@@ -28,6 +29,14 @@ def run():
     raw = io.BytesIO()
     Image.new('RGBA', (2030, 4241), (224, 100, 150, 128)).save(raw, 'PNG', dpi=(720, 720))
     artwork = 'data:image/png;base64,' + base64.b64encode(raw.getvalue()).decode()
+    # Keep a large, lossless RGBA file separate from the small preview.
+    large = io.BytesIO()
+    case = Image.new('RGBA', (2030, 4241), (224, 100, 150, 128))
+    case.paste(Image.frombytes('RGBA', (2030, 1900), random.Random(42).randbytes(2030 * 1900 * 4)), (0, 0))
+    case.save(large, 'PNG', dpi=(720, 720), compress_level=1)
+    assert 10 * 1024**2 < large.tell() < 24 * 1024**2, large.tell()
+    print('CHECKOUT_FIXTURE_PNG_BYTES', large.tell(), flush=True)
+    case.close()
     photo = 'data:image/png;base64,' + base64.b64encode(fixture.fixture.image()).decode()
     mixed = {'version': '5.3.1', 'objects': [
         {'type': 'image', 'role': 'photo', 'src': photo},
@@ -60,6 +69,10 @@ def run():
                     context = browser.new_context(viewport={'width': 390, 'height': 844},
                                                   has_touch=True, is_mobile=True)
                     page = context.new_page()
+                    is_large = name == 'transparent-png'
+                    if is_large:
+                        page.route('**/fixture-720.png', lambda route: route.fulfill(
+                            body=large.getvalue(), content_type='image/png'))
                     requests, responses, status_checks = [], [], []
                     preparation = []
                     page.on('response', lambda response: preparation.append(response.status)
@@ -100,15 +113,22 @@ def run():
                             data.design.templateBinding=contract.binding;
                             for(const item of data.design.objects){item.templateApplicationId=contract.binding.applicationId;item.layerInstanceId=contract.binding.applicationId+':'+item.layerId;}
                           }
+                          let production=data.artwork;
+                          if(data.large){
+                            const blob=await (await fetch('/fixture-720.png')).blob();
+                            production=await new Promise((resolve,reject)=>{
+                              const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(blob);
+                            });
+                          }
                           cartItem={modelId:data.model,styleId:data.style,modelName:'測試型號',styleName:'測試殼款',colorName:'透明',quantity:1,payment:'現金',price:390,
-                            printBase64:data.artwork,mockupBase64:data.artwork,designJson:data.design,
+                            printBase64:production,mockupBase64:data.artwork,designJson:data.design,
                             productionMeta:{ppm:BenfuwanProductionHQ.PPM,dpi:720,width:2030,height:4241}};
                           if(data.keepSource){
                             cartItem.draftKey='protected-source:lost-response';cartItem.draftRevision='source-revision';
                             await idbSet(cartItem.draftKey,{revision:'source-revision',design:data.design});
                           }
                           await idbSet('cart',cartItem);goCheckoutFromCart();
-                        }''', dict(model=fx.model, style=fx.style, artwork=artwork, design=design, keepSource=lose_first))
+                        }''', dict(model=fx.model, style=fx.style, artwork=artwork, design=design, keepSource=lose_first, large=is_large))
                         page.locator('#form-surname').fill('回歸')
                         if name == 'photo-sticker-text':
                             if not preparation:
@@ -159,6 +179,9 @@ def run():
                                 where order_id=?""", (order_id,)).fetchone()
                         assert tuple(handoff) == ('auto-print-handoff-v1', 'PENDING'), handoff
                         for key in ('print_path', 'mockup_path'):
+                            if is_large:
+                                expected = large if key == 'print_path' else raw
+                                assert (Path(app.SAVE_DIR) / order[key]).read_bytes() == expected.getvalue()
                             with Image.open(Path(app.SAVE_DIR) / order[key]) as saved:
                                 assert saved.size == (2030, 4241)
                                 assert abs(saved.info['dpi'][0] - 720) < .1
